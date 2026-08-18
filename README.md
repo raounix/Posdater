@@ -102,6 +102,8 @@ Your original `db/medium.json` is left untouched.
 | `POSDATER_HTTP_TIMEOUT` | `15` | per-request timeout, seconds |
 | `POSDATER_HTTP_WORKERS` | `4` | concurrent feed fetches (across hosts) |
 | `POSDATER_HOST_INTERVAL` | `1.5` | seconds between requests to the *same* host |
+| `POSDATER_BATCH_SIZE` | `0` (all) | sources checked per pass; below your source count enables rotation |
+| `POSDATER_SEND_INTERVAL` | `3` | seconds between Telegram messages |
 | `POSDATER_POLL_INTERVAL` | `3600` | daemon-mode poll interval |
 
 ## Layout
@@ -116,12 +118,32 @@ tests/          python3 -m unittest discover -s tests
 
 ## Rate limits
 
-Medium throttles per host and answers 429 readily, so requests to one host are
-serialised and spaced by `POSDATER_HOST_INTERVAL`; different hosts still run in
-parallel. A 429 is retried up to five times with exponential backoff, honouring
-`Retry-After` when the server sends one. Following 30+ Medium sources means a
-full pass takes roughly a minute — fine for an hourly timer. Raise the interval
-if you still see 429s.
+Medium throttles per host and answers 429 readily. Three things keep that under
+control:
+
+**Spacing.** Requests to one host are serialised and spaced by
+`POSDATER_HOST_INTERVAL`; different hosts still run in parallel.
+
+**Backoff.** A 429 or 5xx is retried with exponential backoff, honouring
+`Retry-After` when the server sends one.
+
+**A circuit breaker.** Once a host has rate-limited three feeds in a row, the
+rest of that host's feeds are skipped for the run rather than each burning its
+own retry budget — that alone is the difference between a 40-second pass and a
+30-minute one. Skipped sources keep their state and come round again next run.
+
+**Rotation is the real fix if you follow a lot of one site.** Set a batch size
+below your source count and run more often:
+
+```bash
+python3 main.py fetch --batch 6        # check only the 6 stalest sources
+```
+
+With 34 sources, `--batch 6` on a 10-minute timer visits every source about
+once an hour while Medium only ever sees six requests at a time instead of
+thirty-four. The bundled `posdater.timer`/`posdater.service` are set up this
+way. Sources are ordered least-recently-checked first, and a source counts as
+checked even when its fetch fails, so a broken feed cannot starve the queue.
 
 ## Tests
 

@@ -22,8 +22,6 @@ log = logging.getLogger(__name__)
 
 API = "https://api.telegram.org/bot{token}/{method}"
 
-# Telegram caps messages to a channel at roughly 20/minute.
-SEND_INTERVAL = 3.0
 MAX_ATTEMPTS = 4
 
 

@@ -8,7 +8,8 @@ import time
 from dataclasses import dataclass, field
 
 from .feeds import Post, discover_feed_url, fetch_all
-from .notify import SEND_INTERVAL, DeliveryError
+from . import config
+from .notify import DeliveryError
 from .sources import RSS, Source, normalize
 from .store import Store
 
@@ -32,13 +33,23 @@ class RunReport:
         return ", ".join(bits)
 
 
-def refresh(store: Store, report: RunReport | None = None) -> RunReport:
-    """Fetch every active source and record posts we have not seen before."""
+def refresh(store: Store, report: RunReport | None = None,
+            batch: int | None = None) -> RunReport:
+    """Fetch sources and record posts we have not seen before.
+
+    With ``batch`` set (or ``POSDATER_BATCH_SIZE``), only that many
+    least-recently-checked sources are visited, so consecutive runs rotate
+    through the list instead of hitting every feed at once.
+    """
     report = report or RunReport()
-    sources = store.sources()
+    batch = config.BATCH_SIZE if batch is None else batch
+    total = len(store.sources())
+    sources = store.sources_due(batch) if batch and batch < total else store.sources()
     if not sources:
         log.info("No sources configured.")
         return report
+    if batch and batch < total:
+        log.info("Checking %s of %s sources this pass.", len(sources), total)
 
     posts, failures = fetch_all(sources)
     report.fetched += len(posts)
@@ -53,6 +64,9 @@ def refresh(store: Store, report: RunReport | None = None) -> RunReport:
     for source in sources:
         if source.id not in failed_ids:
             store.clear_legacy_marks(source.id)
+
+    # Advance the rotation for everything we attempted, successful or not.
+    store.touch_sources(s.id for s in sources)
 
     log.info("Fetched %s posts from %s sources; %s new.", len(posts), len(sources), len(new_posts))
     return report
@@ -78,7 +92,13 @@ def _ingest(store: Store, posts: list[Post]) -> list[Post]:
     return store.ingest(unread)
 
 
-def deliver(store: Store, notifier, report: RunReport | None = None, limit: int = 50) -> RunReport:
+def deliver(
+    store: Store,
+    notifier,
+    report: RunReport | None = None,
+    limit: int = 50,
+    interval: float | None = None,
+) -> RunReport:
     """Send everything still pending.
 
     Each post is marked delivered immediately after its own send succeeds, so a
@@ -86,6 +106,7 @@ def deliver(store: Store, notifier, report: RunReport | None = None, limit: int 
     what did not.
     """
     report = report or RunReport()
+    interval = config.SEND_INTERVAL if interval is None else interval
     pending = store.pending_delivery(limit=limit)
     if not pending:
         return report
@@ -102,15 +123,16 @@ def deliver(store: Store, notifier, report: RunReport | None = None, limit: int 
             continue
         store.mark_delivered([post.guid])
         report.delivered += 1
-        if index + 1 < len(pending):
-            time.sleep(SEND_INTERVAL)
+        if interval and index + 1 < len(pending):
+            time.sleep(interval)
     return report
 
 
-def run_once(store: Store, notifier, limit: int = 50) -> RunReport:
+def run_once(store: Store, notifier, limit: int = 50,
+             interval: float | None = None, batch: int | None = None) -> RunReport:
     report = RunReport()
-    refresh(store, report)
-    deliver(store, notifier, report, limit=limit)
+    refresh(store, report, batch=batch)
+    deliver(store, notifier, report, limit=limit, interval=interval)
     return report
 
 

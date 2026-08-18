@@ -31,9 +31,15 @@ MEDIA = "{http://search.yahoo.com/mrss/}"
 MAX_FEED_BYTES = 8 * 1024 * 1024
 
 # Medium answers 429 quickly when a lot of feeds are pulled back to back.
-MAX_ATTEMPTS = 5
+MAX_ATTEMPTS = 3
 BACKOFF_BASE = 3.0
-MAX_BACKOFF = 120.0
+MAX_BACKOFF = 60.0
+
+# Once a host has rate-limited us this many times in a row, stop trying it for
+# the rest of the run. Retrying every remaining feed individually turns a
+# throttled pass into a half-hour of sleeping for no new data; the sources that
+# get skipped keep their state and are simply picked up on the next run.
+HOST_FAILURE_THRESHOLD = 3
 
 # Medium rate-limits per host, not per connection, so firing four workers at it
 # just earns four 429s. Requests to one host are serialised and spaced out;
@@ -42,7 +48,33 @@ HOST_MIN_INTERVAL = float(os.environ.get("POSDATER_HOST_INTERVAL", "1.5"))
 
 _host_locks: dict[str, threading.Lock] = {}
 _host_last: dict[str, float] = {}
+_host_strikes: dict[str, int] = {}
 _registry_lock = threading.Lock()
+
+
+def reset_host_state() -> None:
+    """Clear throttle bookkeeping. Called at the start of each fetch pass."""
+    with _registry_lock:
+        _host_strikes.clear()
+
+
+def _host_of(url: str) -> str:
+    return urlparse(url).netloc.lower()
+
+
+def _record_strike(url: str) -> None:
+    with _registry_lock:
+        _host_strikes[_host_of(url)] = _host_strikes.get(_host_of(url), 0) + 1
+
+
+def _clear_strikes(url: str) -> None:
+    with _registry_lock:
+        _host_strikes.pop(_host_of(url), None)
+
+
+def _circuit_open(url: str) -> bool:
+    with _registry_lock:
+        return _host_strikes.get(_host_of(url), 0) >= HOST_FAILURE_THRESHOLD
 
 
 @contextmanager
@@ -73,6 +105,10 @@ class Post:
 
 class FeedError(RuntimeError):
     """A feed could not be retrieved or parsed."""
+
+
+class HostRateLimited(FeedError):
+    """The host is throttling us; remaining feeds on it are skipped this run."""
 
 
 def _text(element: ET.Element | None) -> str | None:
@@ -167,6 +203,9 @@ def _get(url: str, getter) -> bytes:
     ``Retry-After`` is honoured when the server sends one; otherwise the wait
     grows exponentially. A 4xx that is not 429 is permanent and fails at once.
     """
+    if _circuit_open(url):
+        raise HostRateLimited(f"{_host_of(url)} is rate-limiting; skipped this run")
+
     last: Exception | None = None
     for attempt in range(1, MAX_ATTEMPTS + 1):
         response = None
@@ -188,13 +227,16 @@ def _get(url: str, getter) -> bytes:
                 wait = min(MAX_BACKOFF, float(retry_after) if (retry_after or "").isdigit()
                            else BACKOFF_BASE * 2 ** (attempt - 1))
                 last = FeedError(f"HTTP {status}")
-                if attempt < MAX_ATTEMPTS:
+                if attempt < MAX_ATTEMPTS and not _circuit_open(url):
                     log.info("%s -> HTTP %s, waiting %.0fs (attempt %s/%s)",
                              url, status, wait, attempt, MAX_ATTEMPTS)
                     time.sleep(wait)
                     continue
-                raise FeedError(f"HTTP {status} after {MAX_ATTEMPTS} attempts")
+                if status == 429:
+                    _record_strike(url)
+                raise FeedError(f"HTTP {status} after {attempt} attempt(s)")
             response.raise_for_status()
+            _clear_strikes(url)
 
             declared = response.headers.get("Content-Length")
             if declared and declared.isdigit() and int(declared) > MAX_FEED_BYTES:
@@ -234,6 +276,7 @@ def fetch_all(sources: list[Source]) -> tuple[list[Post], list[tuple[Source, str
     failures: list[tuple[Source, str]] = []
     if not sources:
         return posts, failures
+    reset_host_state()
 
     workers = max(1, min(config.HTTP_WORKERS, len(sources)))
     with requests.Session() as session, ThreadPoolExecutor(workers) as pool:

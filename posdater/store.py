@@ -22,7 +22,7 @@ from . import config
 from .feeds import Post
 from .sources import Source, normalize
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sources (
@@ -32,6 +32,9 @@ CREATE TABLE IF NOT EXISTS sources (
     label    TEXT,
     added_at TEXT    NOT NULL,
     active   INTEGER NOT NULL DEFAULT 1,
+    -- When this source was last attempted. Drives round-robin fetching so a
+    -- run touches only the stalest few sources instead of every feed at once.
+    last_checked TEXT,
     UNIQUE(kind, value)
 );
 
@@ -94,6 +97,10 @@ class Store:
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(_SCHEMA)
+            # Databases created before v3 predate sources.last_checked.
+            columns = {r[1] for r in conn.execute("PRAGMA table_info(sources)")}
+            if "last_checked" not in columns:
+                conn.execute("ALTER TABLE sources ADD COLUMN last_checked TEXT")
             conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             conn.commit()
         finally:
@@ -144,6 +151,44 @@ class Store:
                 )
                 for row in conn.execute(query)
             ]
+
+    def sources_due(self, limit: int) -> list[Source]:
+        """The ``limit`` least-recently-checked active sources.
+
+        Never-checked sources sort first, so a newly added feed is picked up on
+        the next run rather than waiting out a full rotation.
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT id, kind, value, label, active FROM sources
+                   WHERE active=1
+                   ORDER BY COALESCE(last_checked, '') ASC, id ASC
+                   LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        return [
+            Source(kind=r["kind"], value=r["value"], id=r["id"],
+                   label=r["label"], active=bool(r["active"]))
+            for r in rows
+        ]
+
+    def touch_sources(self, source_ids: Iterable[int]) -> int:
+        """Mark sources as attempted, whatever the outcome.
+
+        Failures advance the rotation too -- otherwise a permanently broken or
+        throttled feed would sit at the head of the queue forever and starve
+        everything behind it.
+        """
+        ids = list(source_ids)
+        if not ids:
+            return 0
+        now = _now()
+        with self._connect() as conn:
+            placeholders = ",".join("?" * len(ids))
+            return conn.execute(
+                f"UPDATE sources SET last_checked=? WHERE id IN ({placeholders})",
+                [now, *ids],
+            ).rowcount
 
     # -------------------------------------------------------------------- posts
 

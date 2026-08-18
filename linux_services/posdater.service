@@ -15,7 +15,10 @@ Wants=network-online.target
 Type=oneshot
 User=dev
 WorkingDirectory=/home/dev/Posdater
-ExecStart=/usr/bin/python3 /home/dev/Posdater/services/telegram_bot.py --once
+# --batch 6 with the 10-minute timer checks every source about once an hour
+# while Medium only ever sees six requests at a time. Raise the batch (or drop
+# the flag) if you follow few enough sources not to get rate-limited.
+ExecStart=/usr/bin/python3 /home/dev/Posdater/services/telegram_bot.py --once --batch 6
 
 # The credentials file is the only secret; keep the rest of the disk read-only.
 ReadWritePaths=/home/dev/Posdater/db

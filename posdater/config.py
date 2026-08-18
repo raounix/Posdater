@@ -25,6 +25,15 @@ HTTP_TIMEOUT = float(os.environ.get("POSDATER_HTTP_TIMEOUT", "15"))
 HTTP_WORKERS = int(os.environ.get("POSDATER_HTTP_WORKERS", "4"))
 USER_AGENT = "Posdater/2.0 (+https://github.com/raounix/Posdater)"
 
+# Seconds between Telegram messages. The API caps a channel at ~20/minute.
+SEND_INTERVAL = float(os.environ.get("POSDATER_SEND_INTERVAL", "3"))
+
+# How many sources a single pass checks. 0 means "all of them". Setting this
+# below your source count spreads the load: pair it with a shorter poll
+# interval so each source is still visited about as often, while the host sees
+# a trickle of requests instead of one burst (which is what earns a 429).
+BATCH_SIZE = int(os.environ.get("POSDATER_BATCH_SIZE", "0"))
+
 # How often the bot polls, in seconds.
 POLL_INTERVAL = int(os.environ.get("POSDATER_POLL_INTERVAL", "3600"))
 

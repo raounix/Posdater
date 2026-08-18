@@ -7,10 +7,11 @@ No third-party test runner required.
 from __future__ import annotations
 
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
-from posdater import service, sources
+from posdater import feeds, service, sources
 from posdater.service import legacy_fingerprint
 from posdater.feeds import Post, parse
 from posdater.notify import format_post
@@ -189,6 +190,144 @@ class TestLegacyReadMarkers(unittest.TestCase):
         self.store.set_legacy_marks(self.source.id, ["abc123"])
         self.store.remove_source_by_id(self.source.id)
         self.assertEqual(self.store.legacy_marks(), {})
+
+
+class TestRateLimiting(unittest.TestCase):
+    """A throttled host must not turn one pass into half an hour of sleeping."""
+
+    class _Resp:
+        def __init__(self, status):
+            self.status_code = status
+            self.headers = {}
+
+        def raise_for_status(self):
+            pass
+
+        def close(self):
+            pass
+
+    def setUp(self):
+        feeds.reset_host_state()
+        self._backoff = feeds.BACKOFF_BASE
+        self._interval = feeds.HOST_MIN_INTERVAL
+        feeds.BACKOFF_BASE = 0.001
+        feeds.HOST_MIN_INTERVAL = 0.0
+
+    def tearDown(self):
+        feeds.BACKOFF_BASE = self._backoff
+        feeds.HOST_MIN_INTERVAL = self._interval
+        feeds.reset_host_state()
+
+    def test_breaker_stops_hammering_a_throttled_host(self):
+        calls = []
+
+        class Getter:
+            def get(inner, url, **kwargs):
+                calls.append(url)
+                return TestRateLimiting._Resp(429)
+
+        skipped = 0
+        for i in range(20):
+            try:
+                feeds._get(f"https://medium.com/feed/tag/t{i}", Getter())
+            except feeds.HostRateLimited:
+                skipped += 1
+            except feeds.FeedError:
+                pass
+        self.assertEqual(len(calls), feeds.HOST_FAILURE_THRESHOLD * feeds.MAX_ATTEMPTS)
+        self.assertEqual(skipped, 20 - feeds.HOST_FAILURE_THRESHOLD)
+
+    def test_breaker_is_per_host(self):
+        class Getter:
+            def get(inner, url, **kwargs):
+                return TestRateLimiting._Resp(429 if "medium" in url else 500)
+
+        for i in range(5):
+            with self.assertRaises(feeds.FeedError):
+                feeds._get(f"https://medium.com/feed/{i}", Getter())
+        self.assertTrue(feeds._circuit_open("https://medium.com/feed/x"))
+        self.assertFalse(feeds._circuit_open("https://youtube.com/feeds/x"))
+
+    def test_same_host_requests_are_spaced_out(self):
+        feeds.HOST_MIN_INTERVAL = 0.05
+        start = time.monotonic()
+        for _ in range(3):
+            with feeds._host_slot("https://medium.com/feed/x"):
+                pass
+        self.assertGreaterEqual(time.monotonic() - start, 0.1)
+
+    def test_distinct_hosts_are_not_serialised(self):
+        feeds.HOST_MIN_INTERVAL = 0.2
+        start = time.monotonic()
+        for host in ("a.test", "b.test", "c.test"):
+            with feeds._host_slot(f"https://{host}/feed"):
+                pass
+        self.assertLess(time.monotonic() - start, 0.2)
+
+
+class TestDeliveryDoesNotTouchReadState(unittest.TestCase):
+    """Delivering to Telegram must never silently mark posts read."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = Store(Path(self._tmp.name) / "t.sqlite3")
+        self.src = self.store.add_source("medium_tag", "python")
+        self.posts = [
+            Post(f"g{i}", f"T{i}", f"https://x.test/{i}", None, None, self.src.id)
+            for i in range(5)
+        ]
+        self.store.ingest(self.posts)
+
+    def test_deliver_leaves_read_untouched(self):
+        class Sink:
+            def send_post(inner, post, label=None):
+                pass
+
+        self.assertEqual(self.store.stats()["unread"], 5)
+        service.deliver(self.store, Sink(), limit=5, interval=0)
+        self.assertEqual(self.store.stats()["pending"], 0)
+        self.assertEqual(self.store.stats()["unread"], 5)
+
+    def test_refetching_the_same_posts_leaves_read_untouched(self):
+        self.store.mark_read(["g0", "g1"])
+        service._ingest(self.store, self.posts)
+        self.assertEqual(self.store.stats()["unread"], 3)
+
+
+class TestRotation(unittest.TestCase):
+    """Round-robin fetching: spread the load so one host is not burst-hit."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = Store(Path(self._tmp.name) / "t.sqlite3")
+        self.ids = [self.store.add_source("medium_tag", f"tag{i}").id for i in range(10)]
+
+    def test_never_checked_sources_come_first(self):
+        self.store.touch_sources(self.ids[:5])
+        due = [s.value for s in self.store.sources_due(5)]
+        self.assertEqual(sorted(due), sorted(f"tag{i}" for i in range(5, 10)))
+
+    def test_rotation_covers_everything_then_wraps(self):
+        seen = []
+        for _ in range(5):                      # 5 passes of 2 = all 10
+            batch = self.store.sources_due(2)
+            seen += [s.value for s in batch]
+            self.store.touch_sources(s.id for s in batch)
+        self.assertEqual(sorted(seen), sorted(f"tag{i}" for i in range(10)))
+        # next pass wraps back round to the oldest
+        self.assertEqual([s.value for s in self.store.sources_due(2)], ["tag0", "tag1"])
+
+    def test_a_failing_source_does_not_starve_the_queue(self):
+        # touch_sources is called for attempted sources regardless of outcome
+        for _ in range(3):
+            batch = self.store.sources_due(1)
+            self.store.touch_sources(s.id for s in batch)
+        self.assertEqual([s.value for s in self.store.sources_due(1)], ["tag3"])
+
+    def test_batch_larger_than_source_count_returns_all(self):
+        self.assertEqual(len(self.store.sources_due(99)), 10)
 
 
 class TestFormatting(unittest.TestCase):

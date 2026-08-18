@@ -1,11 +1,11 @@
 [Unit]
-Description=Check followed feeds hourly
+Description=Check a slice of the followed feeds every 10 minutes
 
 [Timer]
 OnBootSec=2min
-OnUnitActiveSec=1h
+OnUnitActiveSec=10min
 # Spread the load so every Posdater install does not hit Medium on the hour.
-RandomizedDelaySec=5min
+RandomizedDelaySec=2min
 Persistent=true
 
 [Install]

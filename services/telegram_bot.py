@@ -42,8 +42,8 @@ def _handle_signal(signum, _frame) -> None:
     log.info("Received %s; finishing the current cycle then exiting.", signal.Signals(signum).name)
 
 
-def cycle(store: Store, notifier) -> None:
-    report = service.run_once(store, notifier)
+def cycle(store: Store, notifier, batch: int | None = None) -> None:
+    report = service.run_once(store, notifier, batch=batch)
     log.info("Cycle complete: %s", report.summary())
     for name, error in report.failed_feeds:
         log.warning("feed %s: %s", name, error)
@@ -57,6 +57,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="print instead of sending")
     parser.add_argument("--interval", type=int, default=config.POLL_INTERVAL,
                         help="seconds between cycles in daemon mode")
+    parser.add_argument("--batch", type=int, default=None, metavar="N",
+                        help="check only the N least-recently-checked sources per cycle")
     args = parser.parse_args(argv)
 
     logging.basicConfig(
@@ -76,7 +78,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.once:
-        cycle(store, notifier)
+        cycle(store, notifier, batch=args.batch)
         return 0
 
     log.info("Starting; polling every %ss. Database: %s", args.interval, store.path)
@@ -84,7 +86,7 @@ def main(argv: list[str] | None = None) -> int:
     while not _stop:
         delay = args.interval
         try:
-            cycle(store, notifier)
+            cycle(store, notifier, batch=args.batch)
             failures = 0
         except Exception:  # noqa: BLE001 - a daemon must survive any single cycle
             failures += 1

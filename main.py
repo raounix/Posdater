@@ -90,7 +90,7 @@ def cmd_remove(store: Store, args) -> int:
 
 
 def cmd_fetch(store: Store, args) -> int:
-    report = service.refresh(store)
+    report = service.refresh(store, batch=getattr(args, "batch", None))
     print(report.summary())
     for name, error in report.failed_feeds:
         print(f"  ! {name}: {error}", file=sys.stderr)
@@ -127,7 +127,8 @@ def cmd_run(store: Store, args) -> int:
         except ConfigError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
-    report = service.run_once(store, notifier, limit=args.limit)
+    report = service.run_once(store, notifier, limit=args.limit,
+                              batch=getattr(args, "batch", None))
     print(report.summary())
     for name, error in report.failed_feeds + report.failed_sends:
         print(f"  ! {name}: {error}", file=sys.stderr)
@@ -227,7 +228,10 @@ def interactive(store: Store) -> int:
         if raw in ("0", "q", "quit", "exit", ""):
             return 0
         try:
-            MENU[int(raw) - 1][1](store)
+            choice = int(raw)
+            if not 1 <= choice <= len(MENU):
+                raise IndexError(choice)
+            MENU[choice - 1][1](store)
         except (ValueError, IndexError):
             print("Not a valid choice.")
         except KeyboardInterrupt:
@@ -262,7 +266,10 @@ def build_parser() -> argparse.ArgumentParser:
     remove.add_argument("value")
     remove.set_defaults(func=cmd_remove)
 
-    sub.add_parser("fetch", help="check feeds, record new posts").set_defaults(func=cmd_fetch)
+    fetch = sub.add_parser("fetch", help="check feeds, record new posts")
+    fetch.add_argument("--batch", type=int, metavar="N",
+                       help="check only the N least-recently-checked sources")
+    fetch.set_defaults(func=cmd_fetch)
 
     unread = sub.add_parser("unread", help="list posts you have not read")
     unread.add_argument("--limit", type=int, default=50)
@@ -276,6 +283,8 @@ def build_parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="fetch, then send anything pending to Telegram")
     run.add_argument("--dry-run", action="store_true", help="print instead of sending")
     run.add_argument("--limit", type=int, default=50)
+    run.add_argument("--batch", type=int, metavar="N",
+                     help="check only the N least-recently-checked sources")
     run.set_defaults(func=cmd_run)
 
     mig = sub.add_parser("migrate", help="import the old JSON files")
