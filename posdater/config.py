@@ -28,6 +28,11 @@ USER_AGENT = "Posdater/2.0 (+https://github.com/raounix/Posdater)"
 # Seconds between Telegram messages. The API caps a channel at ~20/minute.
 SEND_INTERVAL = float(os.environ.get("POSDATER_SEND_INTERVAL", "3"))
 
+# When you follow a new source, treat the posts already in its feed as read?
+# Default yes, so following a busy tag does not dump its backlog on you. Set
+# POSDATER_SEED_NEW_SOURCES=0 if you would rather read that backlog yourself.
+SEED_NEW_SOURCES = os.environ.get("POSDATER_SEED_NEW_SOURCES", "1") not in ("0", "false", "no")
+
 # How many sources a single pass checks. 0 means "all of them". Setting this
 # below your source count spreads the load: pair it with a shorter poll
 # interval so each source is still visited about as often, while the host sees

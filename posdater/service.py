@@ -33,13 +33,21 @@ class RunReport:
         return ", ".join(bits)
 
 
-def refresh(store: Store, report: RunReport | None = None,
-            batch: int | None = None) -> RunReport:
+def refresh(store: Store, report: RunReport | None = None, batch: int | None = None,
+            on_progress=None, on_new=None) -> RunReport:
     """Fetch sources and record posts we have not seen before.
+
+    Posts are stored **as each feed returns**, not in one batch at the end, so a
+    caller can surface them while the rest of the pass is still running. With
+    30+ throttled sources a full pass takes a minute; waiting for all of it
+    before showing anything makes the tool feel broken.
 
     With ``batch`` set (or ``POSDATER_BATCH_SIZE``), only that many
     least-recently-checked sources are visited, so consecutive runs rotate
     through the list instead of hitting every feed at once.
+
+    ``on_progress(event)`` fires per source as it completes.
+    ``on_new(posts)`` fires per source with whatever was genuinely new.
     """
     report = report or RunReport()
     batch = config.BATCH_SIZE if batch is None else batch
@@ -51,12 +59,20 @@ def refresh(store: Store, report: RunReport | None = None,
     if batch and batch < total:
         log.info("Checking %s of %s sources this pass.", len(sources), total)
 
-    posts, failures = fetch_all(sources)
+    marks = store.legacy_marks()
+
+    def handle(event) -> None:
+        if event.posts:
+            fresh = _ingest(store, event.posts, marks)
+            report.new += len(fresh)
+            if fresh and on_new:
+                on_new(fresh)
+        if on_progress:
+            on_progress(event)
+
+    posts, failures = fetch_all(sources, on_progress=handle)
     report.fetched += len(posts)
     report.failed_feeds.extend((s.display, err) for s, err in failures)
-
-    new_posts = _ingest(store, posts)
-    report.new += len(new_posts)
 
     # A source we fetched successfully has had its whole current feed window
     # recorded by guid, so its pre-2.0 title markers have done their job.
@@ -68,13 +84,13 @@ def refresh(store: Store, report: RunReport | None = None,
     # Advance the rotation for everything we attempted, successful or not.
     store.touch_sources(s.id for s in sources)
 
-    log.info("Fetched %s posts from %s sources; %s new.", len(posts), len(sources), len(new_posts))
+    log.info("Fetched %s posts from %s sources; %s new.", len(posts), len(sources), report.new)
     return report
 
 
-def _ingest(store: Store, posts: list[Post]) -> list[Post]:
+def _ingest(store: Store, posts: list[Post], marks: dict[int, set[str]] | None = None) -> list[Post]:
     """Record posts, respecting any pre-2.0 read markers still on file."""
-    marks = store.legacy_marks()
+    marks = store.legacy_marks() if marks is None else marks
     if not marks:
         return store.ingest(posts)
 
@@ -128,10 +144,10 @@ def deliver(
     return report
 
 
-def run_once(store: Store, notifier, limit: int = 50,
-             interval: float | None = None, batch: int | None = None) -> RunReport:
+def run_once(store: Store, notifier, limit: int = 50, interval: float | None = None,
+             batch: int | None = None, on_progress=None, on_new=None) -> RunReport:
     report = RunReport()
-    refresh(store, report, batch=batch)
+    refresh(store, report, batch=batch, on_progress=on_progress, on_new=on_new)
     deliver(store, notifier, report, limit=limit, interval=interval)
     return report
 
@@ -149,7 +165,7 @@ def add_source(
     store: Store,
     kind: str,
     value: str,
-    backfill: bool = False,
+    backfill: bool | None = None,
     known_fingerprints: set[str] | None = None,
 ) -> tuple[Source, int, int]:
     """Follow a new source. Returns ``(source, marked_seen, left_pending)``.
@@ -163,6 +179,7 @@ def add_source(
       is treated as genuinely new. This is what preserves read state across the
       JSON-to-SQLite migration.
     """
+    backfill = (not config.SEED_NEW_SOURCES) if backfill is None else backfill
     if kind == RSS:
         # Accept a homepage, not just a feed URL: resolve it before storing so
         # the DB always holds something we can actually fetch.

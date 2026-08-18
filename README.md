@@ -31,8 +31,17 @@ python3 main.py read --all
 python3 main.py run --dry-run                    # what would go to Telegram
 ```
 
-Following a source records its current posts as already seen, so a busy tag
-doesn't dump its backlog on you. Pass `--backfill` if you do want them.
+By default, following a source records the posts already in its feed as read,
+so a busy tag doesn't dump its backlog on you. If you'd rather read that
+backlog:
+
+```bash
+python3 main.py add medium_tag software-architecture --backfill   # at add time
+python3 main.py backfill medium_tag software-architecture          # after the fact
+```
+
+Set `POSDATER_SEED_NEW_SOURCES=0` to make `--backfill` the default for every
+new source. The interactive menu asks either way.
 
 Source kinds: `medium_user`, `medium_tag`, `medium_publication`, `youtube`,
 `rss`. YouTube needs the `UC…` channel id — a `@handle` URL doesn't expose it;
@@ -66,10 +75,19 @@ pip install -r requirements-web.txt
 uvicorn api.main:app --host 127.0.0.1 --port 8000
 ```
 
-The page reads from SQLite and does no network I/O, so it loads instantly no
-matter how many sources you follow; "Check feeds" is what goes out to the
-network. The write endpoints are unauthenticated — keep it bound to
-`127.0.0.1`.
+- **Search** across titles, authors and source names, with matches highlighted.
+  Press `/` to jump to the box, `Escape` to clear.
+- **Filter** by source from the sidebar, each showing its unread count, and
+  switch between Unread and All.
+- **Live refresh.** "Check feeds" (or `r`) starts a background pass and returns
+  at once. A progress bar shows which feed is being read and how far along it
+  is, and **posts appear as each feed lands** — the first ones show up in about
+  a second even though a full 36-source pass takes a minute. Reloading the page
+  mid-pass rejoins the running job rather than starting a second one.
+
+The page itself does no network I/O — it reads SQLite, so it loads instantly no
+matter how many sources you follow. The write endpoints are unauthenticated;
+keep it bound to `127.0.0.1`.
 
 ## Upgrading from the JSON version
 
@@ -103,6 +121,7 @@ Your original `db/medium.json` is left untouched.
 | `POSDATER_HTTP_WORKERS` | `4` | concurrent feed fetches (across hosts) |
 | `POSDATER_HOST_INTERVAL` | `1.5` | seconds between requests to the *same* host |
 | `POSDATER_BATCH_SIZE` | `0` (all) | sources checked per pass; below your source count enables rotation |
+| `POSDATER_SEED_NEW_SOURCES` | `1` | mark a new source's existing posts as read; `0` keeps them unread |
 | `POSDATER_SEND_INTERVAL` | `3` | seconds between Telegram messages |
 | `POSDATER_POLL_INTERVAL` | `3600` | daemon-mode poll interval |
 
@@ -144,6 +163,18 @@ once an hour while Medium only ever sees six requests at a time instead of
 thirty-four. The bundled `posdater.timer`/`posdater.service` are set up this
 way. Sources are ordered least-recently-checked first, and a source counts as
 checked even when its fetch fails, so a broken feed cannot starve the queue.
+
+## Progress output
+
+`fetch`, `run` and `migrate` render a progress bar on a TTY — which feed is
+being read, how many are done, and a running count of new posts:
+
+```
+  ⠹ [━━━━━━━━━┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈]  12/36  ✓ @securitylit  +20 new
+```
+
+Piped to a file or a systemd journal it falls back to one line per failure, so
+logs stay readable.
 
 ## Tests
 

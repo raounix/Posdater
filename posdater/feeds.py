@@ -7,7 +7,8 @@ import os
 import threading
 import time
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -91,6 +92,22 @@ def _host_slot(url: str):
             yield
         finally:
             _host_last[host] = time.monotonic()
+
+
+@dataclass(frozen=True)
+class FetchProgress:
+    """Reported once per source, as soon as that source finishes."""
+
+    done: int
+    total: int
+    source: Source
+    found: int
+    error: str | None
+    posts: list["Post"]
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None
 
 
 @dataclass(frozen=True)
@@ -266,11 +283,18 @@ def fetch(source: Source, session: requests.Session | None = None) -> list[Post]
     ]
 
 
-def fetch_all(sources: list[Source]) -> tuple[list[Post], list[tuple[Source, str]]]:
+def fetch_all(
+    sources: list[Source],
+    on_progress: Callable[[FetchProgress], None] | None = None,
+) -> tuple[list[Post], list[tuple[Source, str]]]:
     """Fetch every source concurrently.
 
     Returns ``(posts, failures)``. One broken feed never prevents the others
     from being delivered -- it is reported and the run continues.
+
+    ``on_progress`` is called once per source as it finishes, in completion
+    order, so callers can render a live progress display instead of blocking
+    silently for a minute.
     """
     posts: list[Post] = []
     failures: list[tuple[Source, str]] = []
@@ -278,18 +302,31 @@ def fetch_all(sources: list[Source]) -> tuple[list[Post], list[tuple[Source, str
         return posts, failures
     reset_host_state()
 
-    workers = max(1, min(config.HTTP_WORKERS, len(sources)))
+    total = len(sources)
+    done = 0
+    workers = max(1, min(config.HTTP_WORKERS, total))
     with requests.Session() as session, ThreadPoolExecutor(workers) as pool:
         futures = {pool.submit(fetch, s, session): s for s in sources}
-        for future, source in futures.items():
+        for future in as_completed(futures):
+            source = futures[future]
+            found, error = [], None
             try:
-                posts.extend(future.result())
+                found = future.result()
+                posts.extend(found)
             except FeedError as exc:
-                failures.append((source, str(exc)))
+                error = str(exc)
+                failures.append((source, error))
                 log.warning("%s: %s", source.display, exc)
             except Exception as exc:  # noqa: BLE001 - one bad feed must not kill the run
-                failures.append((source, repr(exc)))
+                error = repr(exc)
+                failures.append((source, error))
                 log.exception("%s: unexpected failure", source.display)
+            done += 1
+            if on_progress:
+                on_progress(FetchProgress(
+                    done=done, total=total, source=source,
+                    found=len(found), error=error, posts=found,
+                ))
     return posts, failures
 
 

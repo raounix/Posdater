@@ -70,6 +70,11 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _escape_like(term: str) -> str:
+    """Neutralise LIKE wildcards so searching for "100%" or "snake_case" works."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 class Store:
     def __init__(self, path: Path | str | None = None) -> None:
         self.path = Path(path or config.DB_PATH)
@@ -266,6 +271,49 @@ class Store:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def search(self, query: str = "", unread_only: bool = True,
+               source_id: int | None = None, limit: int = 200) -> list[dict]:
+        """Posts matching a free-text query over title, author and source.
+
+        Empty query means "everything", so the same call backs both the default
+        listing and the search box.
+        """
+        where = ["1=1"]
+        params: list = []
+        if unread_only:
+            where.append("p.read=0")
+        if source_id is not None:
+            where.append("p.source_id=?")
+            params.append(source_id)
+        if query.strip():
+            # Every term must appear somewhere in the row: AND of ORs.
+            for term in query.split()[:8]:
+                where.append(
+                    "(p.title LIKE ? ESCAPE '\\' OR p.author LIKE ? ESCAPE '\\' "
+                    "OR s.value LIKE ? ESCAPE '\\')"
+                )
+                like = f"%{_escape_like(term)}%"
+                params += [like, like, like]
+        params.append(limit)
+        sql = f"""SELECT p.guid, p.title, p.url, p.author, p.published, p.read, p.delivered,
+                         s.id AS source_id, s.kind AS source_kind, s.value AS source_value
+                  FROM posts p LEFT JOIN sources s ON s.id = p.source_id
+                  WHERE {' AND '.join(where)}
+                  ORDER BY COALESCE(p.published, p.first_seen) DESC LIMIT ?"""
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(sql, params)]
+
+    def source_counts(self) -> list[dict]:
+        """Per-source unread totals, for the sidebar filters."""
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(
+                """SELECT s.id, s.kind, s.value, s.last_checked,
+                          SUM(CASE WHEN p.read=0 THEN 1 ELSE 0 END) AS unread,
+                          COUNT(p.guid) AS total
+                   FROM sources s LEFT JOIN posts p ON p.source_id = s.id
+                   WHERE s.active=1
+                   GROUP BY s.id ORDER BY unread DESC, s.value ASC""")]
+
     def mark_delivered(self, guids: Iterable[str]) -> int:
         return self._flag("delivered", guids)
 
@@ -283,6 +331,29 @@ class Store:
                 f"UPDATE posts SET {column}=1 WHERE guid IN ({placeholders})", guids
             )
             return cursor.rowcount
+
+    def unseed_source(self, source_id: int) -> int:
+        """Treat a source's posts as new again: unread and undelivered.
+
+        Undoes the seeding that ``add_source`` applies by default, for when you
+        actually wanted to read the backlog.
+        """
+        with self._connect() as conn:
+            return conn.execute(
+                "UPDATE posts SET read=0, delivered=0 WHERE source_id=?", (source_id,)
+            ).rowcount
+
+    def find_source(self, kind: str, value: str) -> Source | None:
+        kind, value = normalize(kind, value)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, kind, value, label, active FROM sources WHERE kind=? AND value=?",
+                (kind, value),
+            ).fetchone()
+        if not row:
+            return None
+        return Source(kind=row["kind"], value=row["value"], id=row["id"],
+                      label=row["label"], active=bool(row["active"]))
 
     def mark_all_read(self) -> int:
         with self._connect() as conn:

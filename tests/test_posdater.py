@@ -330,6 +330,95 @@ class TestRotation(unittest.TestCase):
         self.assertEqual(len(self.store.sources_due(99)), 10)
 
 
+class TestSeeding(unittest.TestCase):
+    """Following a source can either swallow its backlog or hand it to you."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = Store(Path(self._tmp.name) / "t.sqlite3")
+        self.src = self.store.add_source("medium_tag", "software-architecture")
+        self.backlog = [
+            Post(f"g{i}", f"T{i}", f"https://x.test/{i}", None, None, self.src.id)
+            for i in range(10)
+        ]
+
+    def test_seeded_backlog_is_invisible(self):
+        self.store.ingest(self.backlog, mark_seen=True)
+        self.assertEqual(self.store.stats()["unread"], 0)
+        self.assertEqual(self.store.stats()["pending"], 0)
+
+    def test_backfill_command_hands_the_backlog_back(self):
+        self.store.ingest(self.backlog, mark_seen=True)
+        restored = self.store.unseed_source(self.src.id)
+        self.assertEqual(restored, 10)
+        self.assertEqual(self.store.stats()["unread"], 10)
+        self.assertEqual(self.store.stats()["pending"], 10)
+
+    def test_unseed_only_touches_the_named_source(self):
+        other = self.store.add_source("medium_tag", "python")
+        self.store.ingest(self.backlog, mark_seen=True)
+        self.store.ingest(
+            [Post("o1", "O", "https://x.test/o", None, None, other.id)], mark_seen=True)
+        self.store.unseed_source(self.src.id)
+        self.assertEqual(self.store.stats()["unread"], 10)
+
+    def test_find_source_normalises_its_lookup(self):
+        self.assertEqual(
+            self.store.find_source("medium_tag", "Software Architecture").id, self.src.id)
+        self.assertIsNone(self.store.find_source("medium_tag", "nope"))
+
+
+class TestSearch(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = Store(Path(self._tmp.name) / "t.sqlite3")
+        self.src = self.store.add_source("medium_tag", "security")
+        self.other = self.store.add_source("medium_tag", "devops")
+        self.store.ingest([
+            Post("g1", "Finding IDOR in a REST API", "https://x.test/1", "Ann", None, self.src.id),
+            Post("g2", "100% coverage is a lie", "https://x.test/2", "Bob", None, self.src.id),
+            Post("g3", "snake_case vs camelCase", "https://x.test/3", "Ann", None, self.src.id),
+            Post("g4", "Kubernetes autoscaling", "https://x.test/4", "Cid", None, self.other.id),
+        ])
+
+    def guids(self, *args, **kwargs):
+        return sorted(p["guid"] for p in self.store.search(*args, **kwargs))
+
+    def test_empty_query_returns_everything(self):
+        self.assertEqual(len(self.guids("")), 4)
+
+    def test_matches_title_author_and_source(self):
+        self.assertEqual(self.guids("idor"), ["g1"])
+        self.assertEqual(self.guids("ann"), ["g1", "g3"])
+        self.assertEqual(self.guids("devops"), ["g4"])
+
+    def test_all_terms_must_match(self):
+        self.assertEqual(self.guids("idor rest"), ["g1"])
+        self.assertEqual(self.guids("idor kubernetes"), [])
+
+    def test_like_wildcards_are_literal(self):
+        self.assertEqual(self.guids("100%"), ["g2"])
+        self.assertEqual(self.guids("snake_case"), ["g3"])
+        # A bare wildcard matches only rows that really contain that character,
+        # instead of acting as a SQL wildcard and returning everything.
+        self.assertEqual(self.guids("%"), ["g2"])
+        self.assertEqual(self.guids("_"), ["g3"])
+        self.assertEqual(self.guids("%%%"), [])
+
+    def test_quote_in_query_is_data_not_sql(self):
+        self.assertEqual(self.guids("' OR 1=1 --"), [])
+
+    def test_source_filter(self):
+        self.assertEqual(self.guids("", source_id=self.other.id), ["g4"])
+
+    def test_unread_only_toggle(self):
+        self.store.mark_read(["g1"])
+        self.assertNotIn("g1", self.guids("", unread_only=True))
+        self.assertIn("g1", self.guids("", unread_only=False))
+
+
 class TestFormatting(unittest.TestCase):
     def test_html_is_escaped(self):
         post = Post("g", "<b>Hi</b> & bye", "https://x.test/a?b=1&c=2", "A & B", None)

@@ -11,7 +11,7 @@ import argparse
 import logging
 import sys
 
-from posdater import migrate, service
+from posdater import config, migrate, service
 from posdater.config import ConfigError
 from posdater.feeds import FeedError
 from posdater.notify import ConsoleNotifier, TelegramNotifier
@@ -72,10 +72,14 @@ def cmd_add(store: Store, args) -> int:
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+    print(f"Following {source.display}")
     if pending:
-        print(f"Following {source.display}\n  {pending} post(s) queued for delivery.")
+        print(f"  {pending} post(s) kept unread and queued for delivery.")
+    elif seen:
+        print(f"  {seen} existing post(s) marked as already seen.")
     else:
-        print(f"Following {source.display}\n  {seen} existing post(s) marked as already seen.")
+        print("  Its feed returned nothing yet -- it may be empty, or unreachable "
+              "right now. It will be picked up on the next fetch.")
     return 0
 
 
@@ -155,6 +159,28 @@ def cmd_migrate(store: Store, args) -> int:
     return 0
 
 
+def cmd_backfill(store: Store, args) -> int:
+    kind, value = args.kind, args.value
+    if value is None:
+        kind, value = None, args.kind
+    if kind is None:
+        kind = infer_kind(value)
+        if kind is None:
+            print(f"Cannot tell what {value!r} is. Name the kind explicitly.", file=sys.stderr)
+            return 2
+    try:
+        source = store.find_source(kind, value)
+    except InvalidSource as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    if source is None:
+        print(f"Not following {kind} {value!r}.", file=sys.stderr)
+        return 1
+    count = store.unseed_source(source.id)
+    print(f"{count} post(s) from {source.display} are unread and queued again.")
+    return 0
+
+
 def cmd_prune(store: Store, args) -> int:
     print(f"Removed {store.prune(keep_days=args.days)} old post(s).")
     return 0
@@ -187,12 +213,24 @@ MENU = [
 ]
 
 
+def _ask_backfill() -> bool:
+    """True = keep the feed's existing posts unread."""
+    default_seen = config.SEED_NEW_SOURCES
+    prompt = ("Mark the posts already in the feed as read? [Y/n]: "
+              if default_seen else "Mark the posts already in the feed as read? [y/N]: ")
+    answer = input(prompt).strip().lower()
+    if not answer:
+        return not default_seen
+    return answer.startswith("n")
+
+
 def _quick_add(store: Store, kind: str, hint: str) -> int:
     value = input(f"{KIND_LABELS[kind]} ({hint}): ").strip()
     if not value:
         print("Nothing entered.")
         return 1
-    return cmd_add(store, argparse.Namespace(kind=kind, value=value, backfill=False))
+    backfill = _ask_backfill()
+    return cmd_add(store, argparse.Namespace(kind=kind, value=value, backfill=backfill))
 
 
 def _interactive_add(store: Store) -> int:
@@ -211,7 +249,8 @@ def _interactive_add(store: Store) -> int:
         YOUTUBE: "UC... channel id or channel URL", RSS: "site or feed URL",
     }[kind]
     value = input(f"Value ({hint}): ").strip()
-    return cmd_add(store, argparse.Namespace(kind=kind, value=value, backfill=False))
+    backfill = _ask_backfill()
+    return cmd_add(store, argparse.Namespace(kind=kind, value=value, backfill=backfill))
 
 
 def interactive(store: Store) -> int:
@@ -257,8 +296,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add.add_argument("kind", nargs="?", choices=list(KIND_LABELS), metavar="KIND")
     add.add_argument("value", nargs="?")
-    add.add_argument("--backfill", action="store_true",
-                     help="deliver the posts already in the feed instead of seeding them as seen")
+    seeding = add.add_mutually_exclusive_group()
+    seeding.add_argument("--backfill", dest="backfill", action="store_true", default=None,
+                         help="keep the posts already in the feed unread, and deliver them")
+    seeding.add_argument("--seen", dest="backfill", action="store_false",
+                         help="mark the posts already in the feed as read (the default)")
     add.set_defaults(func=cmd_add)
 
     remove = sub.add_parser("remove", help="unfollow a source")
@@ -290,6 +332,16 @@ def build_parser() -> argparse.ArgumentParser:
     mig = sub.add_parser("migrate", help="import the old JSON files")
     mig.add_argument("--backfill", action="store_true")
     mig.set_defaults(func=cmd_migrate)
+
+    back = sub.add_parser(
+        "backfill",
+        help="treat an already-followed source's posts as new again",
+        description="Undoes the 'marked as already seen' that following a source "
+                    "applies by default, so you can read its backlog yourself.",
+    )
+    back.add_argument("kind", nargs="?", choices=list(KIND_LABELS), metavar="KIND")
+    back.add_argument("value", nargs="?")
+    back.set_defaults(func=cmd_backfill)
 
     prune = sub.add_parser("prune", help="delete old delivered+read posts")
     prune.add_argument("--days", type=int, default=180)
