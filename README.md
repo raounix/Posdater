@@ -79,6 +79,11 @@ uvicorn api.main:app --host 127.0.0.1 --port 8000
   Press `/` to jump to the box, `Escape` to clear.
 - **Filter** by source from the sidebar, each showing its unread count, and
   switch between Unread and All.
+- **Manage** what you follow: the sidebar's *Manage* link opens a dialog
+  grouping every source by kind, with its unread/total counts and when it was
+  last checked. Each row can **Unfollow** (two clicks — the first arms it, and
+  it disarms itself after a few seconds) or **Re-read**, which puts that
+  source's posts back to unread. Unfollowing keeps the posts you already have.
 - **Live refresh.** "Check feeds" (or `r`) starts a background pass and returns
   at once. A progress bar shows which feed is being read and how far along it
   is, and **posts appear as each feed lands** — the first ones show up in about

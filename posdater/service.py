@@ -114,12 +114,17 @@ def deliver(
     report: RunReport | None = None,
     limit: int = 50,
     interval: float | None = None,
+    on_send=None,
 ) -> RunReport:
     """Send everything still pending.
 
     Each post is marked delivered immediately after its own send succeeds, so a
     crash halfway through never re-sends what already went out and never drops
     what did not.
+
+    ``on_send(done, total, post, error)`` fires per message. Telegram caps a
+    channel at roughly 20 messages a minute, so a full batch of 50 spends over
+    two minutes pacing itself -- long enough that silence looks like a hang.
     """
     report = report or RunReport()
     interval = config.SEND_INTERVAL if interval is None else interval
@@ -131,24 +136,29 @@ def deliver(
     log.info("Delivering %s pending post(s).", len(pending))
 
     for index, post in enumerate(pending):
+        error = None
         try:
             notifier.send_post(post, labels.get(post.source_id))
         except DeliveryError as exc:
+            error = str(exc)
             log.error("Could not deliver %r: %s", post.title, exc)
-            report.failed_sends.append((post.title, str(exc)))
-            continue
-        store.mark_delivered([post.guid])
-        report.delivered += 1
-        if interval and index + 1 < len(pending):
+            report.failed_sends.append((post.title, error))
+        else:
+            store.mark_delivered([post.guid])
+            report.delivered += 1
+        if on_send:
+            on_send(index + 1, len(pending), post, error)
+        if error is None and interval and index + 1 < len(pending):
             time.sleep(interval)
     return report
 
 
 def run_once(store: Store, notifier, limit: int = 50, interval: float | None = None,
-             batch: int | None = None, on_progress=None, on_new=None) -> RunReport:
+             batch: int | None = None, on_progress=None, on_new=None,
+             on_send=None) -> RunReport:
     report = RunReport()
     refresh(store, report, batch=batch, on_progress=on_progress, on_new=on_new)
-    deliver(store, notifier, report, limit=limit, interval=interval)
+    deliver(store, notifier, report, limit=limit, interval=interval, on_send=on_send)
     return report
 
 

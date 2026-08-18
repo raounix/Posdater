@@ -15,6 +15,7 @@ from posdater import config, migrate, service
 from posdater.config import ConfigError
 from posdater.feeds import FeedError
 from posdater.notify import ConsoleNotifier, TelegramNotifier
+from posdater.progress import SendProgress, Spinner, TerminalProgress
 from posdater.sources import (
     KIND_LABELS,
     MEDIUM_PUB,
@@ -29,8 +30,11 @@ from posdater.store import Store
 
 
 def _setup_logging(verbose: bool) -> None:
+    # WARNING by default: the INFO records go to stderr, which is where the
+    # progress bar draws, and every log line would smear across the bar. The
+    # bar plus the closing summary already say everything INFO was saying.
     logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.INFO,
+        level=logging.DEBUG if verbose else logging.WARNING,
         format="%(levelname)s %(name)s: %(message)s" if verbose else "%(message)s",
     )
 
@@ -64,8 +68,9 @@ def cmd_add(store: Store, args) -> int:
             return 2
     args = argparse.Namespace(kind=kind, value=value, backfill=args.backfill)
     try:
-        source, seen, pending = service.add_source(
-            store, args.kind, args.value, backfill=args.backfill)
+        with Spinner(f"Reading the feed for {value}"):
+            source, seen, pending = service.add_source(
+                store, args.kind, args.value, backfill=args.backfill)
     except (InvalidSource, FeedError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
@@ -94,7 +99,10 @@ def cmd_remove(store: Store, args) -> int:
 
 
 def cmd_fetch(store: Store, args) -> int:
-    report = service.refresh(store, batch=getattr(args, "batch", None))
+    bar = TerminalProgress()
+    report = service.refresh(store, batch=getattr(args, "batch", None),
+                             on_progress=bar, on_new=bar.on_new)
+    bar.finish()
     print(report.summary())
     for name, error in report.failed_feeds:
         print(f"  ! {name}: {error}", file=sys.stderr)
@@ -131,8 +139,13 @@ def cmd_run(store: Store, args) -> int:
         except ConfigError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
+    bar = TerminalProgress()
+    sending = SendProgress()
     report = service.run_once(store, notifier, limit=args.limit,
-                              batch=getattr(args, "batch", None))
+                              batch=getattr(args, "batch", None),
+                              on_progress=bar, on_new=bar.on_new, on_send=sending)
+    bar.finish()
+    sending.finish()
     print(report.summary())
     for name, error in report.failed_feeds + report.failed_sends:
         print(f"  ! {name}: {error}", file=sys.stderr)
@@ -140,7 +153,10 @@ def cmd_run(store: Store, args) -> int:
 
 
 def cmd_migrate(store: Store, args) -> int:
-    result = migrate.run(store, backfill=args.backfill)
+    bar = TerminalProgress()
+    result = migrate.run(store, backfill=args.backfill,
+                         on_progress=bar, on_new=bar.on_new)
+    bar.finish()
     for line in result["added"]:
         print(f"  + {line}")
     for line in result["skipped"]:

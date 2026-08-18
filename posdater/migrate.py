@@ -76,7 +76,8 @@ def discover() -> list[tuple[str, str, set[str]]]:
     return [(kind, value, marks) for (kind, value), marks in merged.items()]
 
 
-def run(store: Store, backfill: bool = False) -> dict[str, list[str]]:
+def run(store: Store, backfill: bool = False,
+        on_progress=None, on_new=None) -> dict[str, list[str]]:
     """Recreate subscriptions from the legacy JSON files.
 
     Sources are registered first and fetched afterwards in a single concurrent
@@ -111,7 +112,7 @@ def run(store: Store, backfill: bool = False) -> dict[str, list[str]]:
 
     if registered:
         log.info("Registered %s source(s); fetching them now.", registered)
-        report = refresh(store)
+        report = refresh(store, on_progress=on_progress, on_new=on_new)
         result["fetched"] = [report.summary()]
         result["failed"] += [f"{name}: {err}" for name, err in report.failed_feeds]
     return result

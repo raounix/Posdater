@@ -121,6 +121,39 @@
                     background:linear-gradient(90deg,var(--line) 25%,var(--bg) 50%,var(--line) 75%);
                     background-size:200% 100%; animation:shimmer 1.3s infinite; }
     @keyframes shimmer { from{background-position:200% 0} to{background-position:-200% 0} }
+    /* ---------- manage sources dialog ---------- */
+    .side-head { display:flex; align-items:baseline; justify-content:space-between; gap:8px; }
+    .side-head button { border:none; background:none; color:var(--accent); padding:0 0 8px;
+                        font-size:.76rem; text-transform:uppercase; letter-spacing:.06em; }
+    .side-head button:hover { text-decoration:underline; }
+    .backdrop { position:fixed; inset:0; background:rgba(0,0,0,.45); display:none;
+                z-index:60; padding:24px 16px; overflow-y:auto; }
+    .backdrop.on { display:block; }
+    .modal { background:var(--panel); border:1px solid var(--line); border-radius:14px;
+             max-width:640px; margin:4vh auto; box-shadow:0 18px 50px rgba(0,0,0,.3); }
+    .modal header { display:flex; align-items:center; justify-content:space-between;
+                    padding:16px 18px; border-bottom:1px solid var(--line); }
+    .modal header h2 { margin:0; font-size:1.05rem; }
+    .modal header button { border:none; background:none; font-size:1.3rem; color:var(--muted);
+                           padding:0 4px; line-height:1; }
+    .modal .scroll { max-height:62vh; overflow-y:auto; padding:6px 0; }
+    .modal footer { padding:11px 18px; border-top:1px solid var(--line);
+                    color:var(--muted); font-size:.82rem; }
+    .grp { padding:12px 18px 4px; font-size:.7rem; text-transform:uppercase;
+           letter-spacing:.08em; color:var(--faint); }
+    .srow { display:flex; align-items:center; gap:10px; padding:8px 18px; }
+    .srow:hover { background:var(--bg); }
+    .srow .name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis;
+                  white-space:nowrap; font-weight:500; }
+    .srow .nums { color:var(--muted); font-size:.8rem; font-variant-numeric:tabular-nums;
+                  white-space:nowrap; }
+    .srow .acts { display:flex; gap:4px; }
+    .srow .acts button { padding:4px 9px; font-size:.8rem; }
+    .srow.confirming { background:color-mix(in srgb, var(--danger) 9%, transparent); }
+    .srow .danger { color:var(--danger); border-color:var(--danger); }
+    .srow.gone { opacity:.4; }
+    .modal .empty { margin:18px; }
+
     #toast { position:fixed; left:50%; bottom:22px; transform:translate(-50%,90px);
              background:var(--fg); color:var(--bg); padding:9px 16px; border-radius:999px;
              font-size:.87rem; transition:transform .25s ease; z-index:50; max-width:88vw; }
@@ -155,7 +188,10 @@
 
 <div class="layout">
   <aside>
-    <h3>Sources</h3>
+    <div class="side-head">
+      <h3>Sources</h3>
+      <button id="manageBtn" title="Add or remove what you follow">Manage</button>
+    </div>
     <ul class="filters" id="filters">
       <li><button class="active" data-source="">
         <span class="src-name">All sources</span><span class="n" id="allCount">{{ stats.unread }}</span>
@@ -191,6 +227,20 @@
     </div>
     <div id="list"></div>
   </main>
+</div>
+
+<div class="backdrop" id="manage" role="dialog" aria-modal="true" aria-labelledby="manageTitle">
+  <div class="modal">
+    <header>
+      <h2 id="manageTitle">What you follow</h2>
+      <button id="manageClose" title="Close" aria-label="Close">×</button>
+    </header>
+    <div class="scroll" id="manageList"></div>
+    <footer>
+      <strong>Unfollow</strong> stops checking that feed. Posts you already have are kept.
+      <strong>Re-read</strong> puts a source's posts back to unread.
+    </footer>
+  </div>
 </div>
 
 <div id="toast"></div>
@@ -499,6 +549,134 @@ $("addForm").addEventListener("submit", async (e) => {
   } finally {
     btn.disabled = false; btn.textContent = "Follow";
   }
+});
+
+/* ---------- manage what you follow ---------- */
+const KIND_TITLES = {
+  medium_user: "Medium accounts",
+  medium_tag: "Medium tags",
+  medium_publication: "Medium publications",
+  youtube: "YouTube channels",
+  rss: "Feeds",
+};
+
+function sourceRow(src) {
+  const row = document.createElement("div");
+  row.className = "srow";
+  row.dataset.id = src.id;
+
+  const name = document.createElement("span");
+  name.className = "name";
+  name.textContent = src.value;
+  name.title = src.value;
+
+  const nums = document.createElement("span");
+  nums.className = "nums";
+  nums.textContent = `${src.unread}/${src.total}`;
+  nums.title = `${src.unread} unread of ${src.total} stored`
+             + (src.last_checked ? ` · last checked ${src.last_checked.slice(0, 16).replace("T", " ")}` : "");
+
+  const acts = document.createElement("div");
+  acts.className = "acts";
+
+  const reread = document.createElement("button");
+  reread.textContent = "↺ Re-read";
+  reread.title = "Mark this source's posts unread again";
+  reread.addEventListener("click", async () => {
+    reread.disabled = true;
+    try {
+      const { restored } = await api(`/api/sources/${src.id}/backfill`, { method: "POST" });
+      toast(`${restored} post(s) from ${src.value} are unread again`);
+      nums.textContent = `${restored}/${src.total}`;
+      await Promise.all([load(), refreshSidebar()]);
+    } catch (err) { toast(err.message, true); }
+    finally { reread.disabled = false; }
+  });
+
+  /* Two-step, so a stray click cannot unfollow something. */
+  const remove = document.createElement("button");
+  remove.textContent = "Unfollow";
+  let armed = false;
+  remove.addEventListener("click", async () => {
+    if (!armed) {
+      armed = true;
+      row.classList.add("confirming");
+      remove.classList.add("danger");
+      remove.textContent = "Really?";
+      setTimeout(() => {
+        if (!armed) return;
+        armed = false;
+        row.classList.remove("confirming");
+        remove.classList.remove("danger");
+        remove.textContent = "Unfollow";
+      }, 4000);
+      return;
+    }
+    remove.disabled = true;
+    try {
+      await api(`/api/sources/${src.id}`, { method: "DELETE" });
+      row.classList.add("gone");
+      row.querySelector(".acts").replaceChildren();
+      nums.textContent = "unfollowed";
+      toast(`Unfollowed ${src.value}`);
+      if (String(state.source) === String(src.id)) {
+        state.source = "";
+        document.querySelector('#filters button[data-source=""]')?.classList.add("active");
+      }
+      await Promise.all([load(), refreshSidebar()]);
+    } catch (err) {
+      toast(err.message, true);
+      remove.disabled = false;
+    }
+  });
+
+  acts.append(reread, remove);
+  row.append(name, nums, acts);
+  return row;
+}
+
+async function renderManage() {
+  const box = $("manageList");
+  box.replaceChildren();
+  let sources;
+  try { ({ sources } = await api("/api/sources")); }
+  catch (err) { toast(err.message, true); return; }
+
+  if (!sources.length) {
+    const e = document.createElement("div");
+    e.className = "empty";
+    e.textContent = "You are not following anything yet.";
+    box.append(e);
+    return;
+  }
+  const groups = new Map();
+  sources.forEach(s => {
+    if (!groups.has(s.kind)) groups.set(s.kind, []);
+    groups.get(s.kind).push(s);
+  });
+  for (const [kind, items] of groups) {
+    const h = document.createElement("div");
+    h.className = "grp";
+    h.textContent = `${KIND_TITLES[kind] || kind} · ${items.length}`;
+    box.append(h);
+    items.sort((a, b) => a.value.localeCompare(b.value)).forEach(s => box.append(sourceRow(s)));
+  }
+}
+
+function openManage() {
+  $("manage").classList.add("on");
+  renderManage();
+}
+function closeManage() {
+  $("manage").classList.remove("on");
+  // The sidebar filter list is server-rendered, so pick up removals.
+  if ($("manageList").querySelector(".gone")) location.reload();
+}
+$("manageBtn").addEventListener("click", openManage);
+$("manageClose").addEventListener("click", closeManage);
+$("manage").addEventListener("click", (e) => { if (e.target === $("manage")) closeManage(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && $("manage").classList.contains("on")) closeManage();
 });
 
 /* If a refresh is already running (another tab, or the page was reloaded), join it. */
