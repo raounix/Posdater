@@ -1,0 +1,64 @@
+"""Paths and credentials.
+
+Every path here is absolute and derived from this file's location, so the app
+behaves identically no matter what the current working directory is (systemd,
+cron, or a shell in any subdirectory).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+DB_PATH = Path(os.environ.get("POSDATER_DB") or ROOT / "db" / "posdater.sqlite3")
+TELEGRAM_CONFIG = Path(
+    os.environ.get("POSDATER_TELEGRAM_CONFIG") or ROOT / "env_files" / "telegram.json"
+)
+LEGACY_MEDIUM_JSON = ROOT / "db" / "medium.json"
+LEGACY_BLOGS_JSON = ROOT / "db" / "blogs.json"
+
+# Network
+HTTP_TIMEOUT = float(os.environ.get("POSDATER_HTTP_TIMEOUT", "15"))
+HTTP_WORKERS = int(os.environ.get("POSDATER_HTTP_WORKERS", "4"))
+USER_AGENT = "Posdater/2.0 (+https://github.com/raounix/Posdater)"
+
+# How often the bot polls, in seconds.
+POLL_INTERVAL = int(os.environ.get("POSDATER_POLL_INTERVAL", "3600"))
+
+
+class ConfigError(RuntimeError):
+    """Raised when required credentials are missing or malformed."""
+
+
+def telegram_credentials() -> tuple[str, str]:
+    """Return ``(token, chat_id)``.
+
+    Environment variables win over the JSON file so the bot can run in a
+    container or a systemd unit without a secrets file on disk.
+    """
+    token = os.environ.get("TELEGRAM_TOKEN")
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+    if token and chat_id:
+        return token, chat_id
+
+    if not TELEGRAM_CONFIG.exists():
+        example = ROOT / "env_files" / "telegram.json.example"
+        raise ConfigError(
+            "No Telegram credentials. Either set TELEGRAM_TOKEN and "
+            f"TELEGRAM_CHAT_ID, or create {TELEGRAM_CONFIG} (template: {example})."
+        )
+
+    try:
+        data = json.loads(TELEGRAM_CONFIG.read_text(encoding="utf-8"))
+        section = data["telegram"]
+        token = token or section["token"]
+        chat_id = chat_id or str(section["channel_id"])
+    except (json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise ConfigError(f"{TELEGRAM_CONFIG} is malformed: {exc}") from exc
+
+    if not token or token.startswith("Your Bot"):
+        raise ConfigError(f"{TELEGRAM_CONFIG} still holds the placeholder token.")
+    return token, chat_id

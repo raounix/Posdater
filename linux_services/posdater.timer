@@ -1,0 +1,12 @@
+[Unit]
+Description=Check followed feeds hourly
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1h
+# Spread the load so every Posdater install does not hit Medium on the hour.
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

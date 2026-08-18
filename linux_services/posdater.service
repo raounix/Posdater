@@ -1,0 +1,28 @@
+# One fetch-and-deliver cycle. Paired with posdater.timer.
+#
+#   sudo cp linux_services/posdater.{service,timer} /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now posdater.timer
+#
+# Edit User= and the two paths below to match your install.
+
+[Unit]
+Description=Posdater - deliver unread posts to Telegram
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=dev
+WorkingDirectory=/home/dev/Posdater
+ExecStart=/usr/bin/python3 /home/dev/Posdater/services/telegram_bot.py --once
+
+# The credentials file is the only secret; keep the rest of the disk read-only.
+ReadWritePaths=/home/dev/Posdater/db
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

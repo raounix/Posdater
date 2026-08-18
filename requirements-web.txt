@@ -1,0 +1,5 @@
+# Optional: only needed for the FastAPI web UI (`uvicorn api.main:app`).
+-r requirements.txt
+fastapi>=0.110
+jinja2>=3.1
+uvicorn[standard]>=0.27

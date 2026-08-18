@@ -1,6 +1,4 @@
-pick
-bs4
-print_color
-lxml
-requests
-python-telegram-bot
+# Core: CLI, feed fetching, and the Telegram bot.
+# Everything else (XML parsing, storage, scheduling) comes from the standard
+# library, so this is the whole runtime for the bot.
+requests>=2.31

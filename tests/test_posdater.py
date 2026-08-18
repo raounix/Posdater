@@ -1,0 +1,204 @@
+"""Tests for the behaviours that were previously broken.
+
+Run with:  python3 -m unittest discover -s tests -v
+No third-party test runner required.
+"""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from posdater import service, sources
+from posdater.service import legacy_fingerprint
+from posdater.feeds import Post, parse
+from posdater.notify import format_post
+from posdater.sources import InvalidSource, Source, normalize
+from posdater.store import Store
+
+RSS = b"""<?xml version="1.0"?>
+<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+  <item><title>First</title><link>https://medium.com/p/aaa</link>
+        <guid>https://medium.com/p/aaa</guid>
+        <pubDate>Wed, 02 Oct 2002 08:00:00 GMT</pubDate>
+        <dc:creator>Ann</dc:creator></item>
+  <item><title>Second</title><link>https://medium.com/p/bbb</link>
+        <guid>https://medium.com/p/bbb</guid></item>
+</channel></rss>"""
+
+ATOM = b"""<?xml version="1.0"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry><title>Video</title><link rel="alternate" href="https://youtu.be/x"/>
+    <id>yt:video:x</id><published>2026-08-01T10:00:00+00:00</published>
+    <author><name>Chan</name></author></entry>
+</feed>"""
+
+
+class TestParsing(unittest.TestCase):
+    def test_rss(self):
+        posts = parse(RSS)
+        self.assertEqual([p.title for p in posts], ["First", "Second"])
+        self.assertEqual(posts[0].guid, "https://medium.com/p/aaa")
+        self.assertEqual(posts[0].author, "Ann")
+        self.assertEqual(posts[0].published, "2002-10-02T08:00:00+00:00")
+
+    def test_atom(self):
+        post = parse(ATOM)[0]
+        self.assertEqual(post.guid, "yt:video:x")
+        self.assertEqual(post.author, "Chan")
+        self.assertEqual(post.published, "2026-08-01T10:00:00+00:00")
+
+    def test_non_http_links_are_dropped(self):
+        evil = RSS.replace(b"https://medium.com/p/aaa</link>", b"javascript:alert(1)</link>")
+        self.assertEqual([p.title for p in parse(evil)], ["Second"])
+
+    def test_item_without_link_is_skipped(self):
+        broken = b'<rss><channel><item><title>T</title></item></channel></rss>'
+        self.assertEqual(parse(broken), [])
+
+
+class TestSourceValidation(unittest.TestCase):
+    def test_handle_is_normalised(self):
+        self.assertEqual(normalize("medium_user", "RaoUnix"), ("medium_user", "@raounix"))
+
+    def test_tag_is_slugified(self):
+        self.assertEqual(normalize("medium_tag", "Machine Learning")[1], "machine-learning")
+
+    def test_youtube_url_yields_channel_id(self):
+        kind, value = normalize("youtube", "https://www.youtube.com/channel/UCXuqSBlHAE6Xw-yeJA0Tunw")
+        self.assertEqual(value, "UCXuqSBlHAE6Xw-yeJA0Tunw")
+
+    def test_values_cannot_reshape_the_url(self):
+        for kind, value in [
+            ("medium_user", "../../tag/x"), ("medium_tag", "../../etc/passwd"),
+            ("medium_tag", "x?a=b"), ("rss", "file:///etc/passwd"),
+            ("rss", "javascript:alert(1)"), ("medium_user", ""),
+        ]:
+            with self.subTest(kind=kind, value=value):
+                with self.assertRaises(InvalidSource):
+                    normalize(kind, value)
+
+    def test_feed_urls(self):
+        self.assertEqual(
+            Source("medium_user", "@ann").feed_url, "https://medium.com/feed/@ann")
+        self.assertEqual(
+            Source("medium_tag", "python").feed_url, "https://medium.com/feed/tag/python")
+        self.assertIn("channel_id=UC", Source("youtube", "UC" + "a" * 22).feed_url)
+
+
+class TestStore(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = Store(Path(self._tmp.name) / "t.sqlite3")
+        self.tag = self.store.add_source("medium_tag", "python")
+        self.other = self.store.add_source("medium_tag", "programming")
+
+    def post(self, guid, title="T", source=None):
+        return Post(guid, title, f"https://x.test/{guid}", "Ann", None,
+                    source.id if source else self.tag.id)
+
+    def test_duplicate_source_rejected(self):
+        with self.assertRaises(ValueError):
+            self.store.add_source("medium_tag", "Python")
+
+    def test_same_post_from_two_sources_is_stored_once(self):
+        fresh = self.store.ingest([
+            self.post("g1", source=self.tag),
+            self.post("g1", source=self.other),
+        ])
+        self.assertEqual(len(fresh), 1)
+
+    def test_edited_title_does_not_resurrect_a_post(self):
+        self.store.ingest([self.post("g1", "Original")])
+        self.assertEqual(self.store.ingest([self.post("g1", "Edited")]), [])
+
+    def test_seeding_a_source_produces_nothing_to_deliver(self):
+        self.store.ingest([self.post(f"g{i}") for i in range(10)], mark_seen=True)
+        self.assertEqual(self.store.pending_delivery(), [])
+        self.assertEqual(self.store.unread(), [])
+
+    def test_undelivered_posts_survive_a_partial_run(self):
+        self.store.ingest([self.post("g1"), self.post("g2")])
+        self.store.mark_delivered(["g1"])  # only the first send succeeded
+        self.assertEqual([p.guid for p in self.store.pending_delivery()], ["g2"])
+
+    def test_marking_read_is_independent_of_delivery(self):
+        self.store.ingest([self.post("g1")])
+        self.store.mark_read(["g1"])
+        self.assertEqual(self.store.unread(), [])
+        self.assertEqual([p.guid for p in self.store.pending_delivery()], ["g1"])
+
+    def test_unread_is_newest_first(self):
+        self.store.ingest([
+            Post("old", "Old", "https://x.test/o", None, "2020-01-01T00:00:00+00:00", self.tag.id),
+            Post("new", "New", "https://x.test/n", None, "2026-01-01T00:00:00+00:00", self.tag.id),
+        ])
+        self.assertEqual([p["guid"] for p in self.store.unread()], ["new", "old"])
+
+    def test_removing_a_source_keeps_post_history(self):
+        self.store.ingest([self.post("g1")])
+        self.store.remove_source_by_id(self.tag.id)
+        self.assertEqual(self.store.stats()["posts"], 1)
+
+    def test_prune_only_removes_handled_posts(self):
+        self.store.ingest([self.post("g1")])
+        self.assertEqual(self.store.prune(keep_days=0), 0)  # still pending
+        self.store.mark_delivered(["g1"])
+        self.store.mark_read(["g1"])
+        self.assertEqual(self.store.prune(keep_days=0), 1)
+
+
+class TestLegacyReadMarkers(unittest.TestCase):
+    """Pre-2.0 installs stored md5-of-title; migration must honour it."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = Store(Path(self._tmp.name) / "t.sqlite3")
+        self.source = self.store.add_source("medium_user", "@ann")
+
+    def post(self, guid, title):
+        return Post(guid, title, f"https://x.test/{guid}", "Ann", None, self.source.id)
+
+    def test_markers_suppress_already_read_posts(self):
+        read_before = self.post("g1", "Old post")
+        self.store.set_legacy_marks(
+            self.source.id, [legacy_fingerprint("Old post")])
+        fresh = service._ingest(self.store, [read_before, self.post("g2", "Brand new")])
+        self.assertEqual([p.guid for p in fresh], ["g2"])
+        self.assertEqual([p.guid for p in self.store.pending_delivery()], ["g2"])
+
+    def test_markers_survive_a_failed_fetch(self):
+        self.store.set_legacy_marks(self.source.id, ["abc123"])
+        self.assertEqual(self.store.legacy_marks(), {self.source.id: {"abc123"}})
+
+    def test_markers_are_cleared_once_applied(self):
+        self.store.set_legacy_marks(self.source.id, ["abc123"])
+        self.store.clear_legacy_marks(self.source.id)
+        self.assertEqual(self.store.legacy_marks(), {})
+
+    def test_fingerprint_matches_the_old_scheme(self):
+        import hashlib
+        title = "Somebody's Watching: Practical Fraud Prevention"
+        self.assertEqual(legacy_fingerprint(title),
+                         hashlib.md5(title.encode()).hexdigest())
+
+    def test_removing_a_source_cascades_to_its_markers(self):
+        self.store.set_legacy_marks(self.source.id, ["abc123"])
+        self.store.remove_source_by_id(self.source.id)
+        self.assertEqual(self.store.legacy_marks(), {})
+
+
+class TestFormatting(unittest.TestCase):
+    def test_html_is_escaped(self):
+        post = Post("g", "<b>Hi</b> & bye", "https://x.test/a?b=1&c=2", "A & B", None)
+        rendered = format_post(post, "Medium tag: python")
+        self.assertIn("&lt;b&gt;Hi&lt;/b&gt; &amp; bye", rendered)
+        self.assertIn("a?b=1&amp;c=2", rendered)
+        self.assertNotIn("<b>Hi</b>", rendered)
+
+
+if __name__ == "__main__":
+    unittest.main()

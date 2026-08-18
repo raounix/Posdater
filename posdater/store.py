@@ -1,0 +1,265 @@
+"""SQLite-backed store for sources and seen posts.
+
+Two invariants matter here:
+
+1. ``posts.guid`` is the primary key **globally**, not per source. A post that
+   shows up under three followed tags is stored once and therefore delivered
+   once.
+2. ``delivered`` flips only after a notifier confirms the send. If the process
+   dies mid-run, the post is still pending and goes out on the next run instead
+   of being silently lost.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from . import config
+from .feeds import Post
+from .sources import Source, normalize
+
+SCHEMA_VERSION = 2
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS sources (
+    id       INTEGER PRIMARY KEY,
+    kind     TEXT    NOT NULL,
+    value    TEXT    NOT NULL,
+    label    TEXT,
+    added_at TEXT    NOT NULL,
+    active   INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(kind, value)
+);
+
+CREATE TABLE IF NOT EXISTS posts (
+    guid       TEXT    PRIMARY KEY,
+    title      TEXT    NOT NULL,
+    url        TEXT    NOT NULL,
+    author     TEXT,
+    published  TEXT,
+    source_id  INTEGER REFERENCES sources(id) ON DELETE SET NULL,
+    first_seen TEXT    NOT NULL,
+    delivered  INTEGER NOT NULL DEFAULT 0,
+    read       INTEGER NOT NULL DEFAULT 0
+);
+
+-- Pre-2.0 read markers (md5 of the post title), kept per source until the feed
+-- window has rolled past them. They are consulted on every fetch, not just at
+-- migration time: if the first fetch after a migration fails (Medium answers
+-- 429 readily), the markers are still here on the next run and the backlog
+-- still does not get re-delivered.
+CREATE TABLE IF NOT EXISTS legacy_marks (
+    source_id   INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    fingerprint TEXT    NOT NULL,
+    PRIMARY KEY (source_id, fingerprint)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_posts_pending ON posts(delivered, first_seen);
+CREATE INDEX IF NOT EXISTS idx_posts_unread  ON posts(read, published DESC);
+"""
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class Store:
+    def __init__(self, path: Path | str | None = None) -> None:
+        self.path = Path(path or config.DB_PATH)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._migrate()
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def _migrate(self) -> None:
+        conn = sqlite3.connect(self.path, timeout=30)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript(_SCHEMA)
+            conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            conn.commit()
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------ sources
+
+    def add_source(self, kind: str, value: str, label: str | None = None) -> Source:
+        """Register a source. Raises :class:`ValueError` if it already exists."""
+        kind, value = normalize(kind, value)
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id FROM sources WHERE kind=? AND value=?", (kind, value)
+            ).fetchone()
+            if existing:
+                raise ValueError(f"{kind} {value!r} is already being followed.")
+            cursor = conn.execute(
+                "INSERT INTO sources (kind, value, label, added_at, active) VALUES (?,?,?,?,1)",
+                (kind, value, label, _now()),
+            )
+            return Source(kind=kind, value=value, id=cursor.lastrowid, label=label)
+
+    def remove_source(self, kind: str, value: str) -> bool:
+        kind, value = normalize(kind, value)
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "DELETE FROM sources WHERE kind=? AND value=?", (kind, value)
+            )
+            return cursor.rowcount > 0
+
+    def remove_source_by_id(self, source_id: int) -> bool:
+        with self._connect() as conn:
+            return conn.execute("DELETE FROM sources WHERE id=?", (source_id,)).rowcount > 0
+
+    def sources(self, active_only: bool = True) -> list[Source]:
+        query = "SELECT id, kind, value, label, active FROM sources"
+        if active_only:
+            query += " WHERE active=1"
+        query += " ORDER BY kind, value"
+        with self._connect() as conn:
+            return [
+                Source(
+                    kind=row["kind"],
+                    value=row["value"],
+                    id=row["id"],
+                    label=row["label"],
+                    active=bool(row["active"]),
+                )
+                for row in conn.execute(query)
+            ]
+
+    # -------------------------------------------------------------------- posts
+
+    def ingest(self, posts: Iterable[Post], mark_seen: bool = False) -> list[Post]:
+        """Insert posts we have never seen before.
+
+        Returns only the genuinely new ones. With ``mark_seen=True`` they are
+        recorded as already delivered and read -- used when a source is first
+        added, so following a new tag does not dump its ten-post backlog on you.
+        """
+        posts = list(posts)
+        if not posts:
+            return []
+        flag = 1 if mark_seen else 0
+        now = _now()
+        fresh: list[Post] = []
+        with self._connect() as conn:
+            for post in posts:
+                cursor = conn.execute(
+                    """INSERT OR IGNORE INTO posts
+                       (guid, title, url, author, published, source_id, first_seen, delivered, read)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (
+                        post.guid, post.title, post.url, post.author,
+                        post.published, post.source_id, now, flag, flag,
+                    ),
+                )
+                if cursor.rowcount:
+                    fresh.append(post)
+        return fresh
+
+    def set_legacy_marks(self, source_id: int, fingerprints: Iterable[str]) -> int:
+        rows = [(source_id, f) for f in fingerprints]
+        if not rows:
+            return 0
+        with self._connect() as conn:
+            conn.executemany(
+                "INSERT OR IGNORE INTO legacy_marks (source_id, fingerprint) VALUES (?,?)", rows
+            )
+        return len(rows)
+
+    def legacy_marks(self) -> dict[int, set[str]]:
+        """All outstanding pre-2.0 read markers, keyed by source id."""
+        marks: dict[int, set[str]] = {}
+        with self._connect() as conn:
+            for row in conn.execute("SELECT source_id, fingerprint FROM legacy_marks"):
+                marks.setdefault(row["source_id"], set()).add(row["fingerprint"])
+        return marks
+
+    def clear_legacy_marks(self, source_id: int) -> int:
+        with self._connect() as conn:
+            return conn.execute(
+                "DELETE FROM legacy_marks WHERE source_id=?", (source_id,)
+            ).rowcount
+
+    def pending_delivery(self, limit: int = 50) -> list[Post]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT guid, title, url, author, published, source_id
+                   FROM posts WHERE delivered=0
+                   ORDER BY COALESCE(published, first_seen) ASC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        return [Post(**dict(row)) for row in rows]
+
+    def unread(self, limit: int = 200) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT p.guid, p.title, p.url, p.author, p.published,
+                          s.kind AS source_kind, s.value AS source_value
+                   FROM posts p LEFT JOIN sources s ON s.id = p.source_id
+                   WHERE p.read=0
+                   ORDER BY COALESCE(p.published, p.first_seen) DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def mark_delivered(self, guids: Iterable[str]) -> int:
+        return self._flag("delivered", guids)
+
+    def mark_read(self, guids: Iterable[str]) -> int:
+        return self._flag("read", guids)
+
+    def _flag(self, column: str, guids: Iterable[str]) -> int:
+        assert column in ("delivered", "read")  # never user input
+        guids = list(guids)
+        if not guids:
+            return 0
+        with self._connect() as conn:
+            placeholders = ",".join("?" * len(guids))
+            cursor = conn.execute(
+                f"UPDATE posts SET {column}=1 WHERE guid IN ({placeholders})", guids
+            )
+            return cursor.rowcount
+
+    def mark_all_read(self) -> int:
+        with self._connect() as conn:
+            return conn.execute("UPDATE posts SET read=1 WHERE read=0").rowcount
+
+    def prune(self, keep_days: int = 180) -> int:
+        """Drop old, fully-handled posts so the database stays bounded."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=keep_days)).isoformat()
+        with self._connect() as conn:
+            deleted = conn.execute(
+                "DELETE FROM posts WHERE delivered=1 AND read=1 AND first_seen < ?",
+                (cutoff,),
+            ).rowcount
+        return deleted
+
+    def stats(self) -> dict[str, int]:
+        with self._connect() as conn:
+            row = conn.execute(
+                """SELECT (SELECT COUNT(*) FROM sources WHERE active=1) AS sources,
+                          COUNT(*) AS posts,
+                          SUM(read=0) AS unread,
+                          SUM(delivered=0) AS pending
+                   FROM posts"""
+            ).fetchone()
+        return {k: row[k] or 0 for k in ("sources", "posts", "unread", "pending")}

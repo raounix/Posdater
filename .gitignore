@@ -162,3 +162,9 @@ cython_debug/
 # For Telegram json file
 telegram.json
 medium.json
+
+# Posdater runtime data
+db/*.sqlite3
+db/*.sqlite3-wal
+db/*.sqlite3-shm
+env_files/telegram.json

@@ -1,0 +1,169 @@
+"""Orchestration: fetch -> record -> deliver."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import time
+from dataclasses import dataclass, field
+
+from .feeds import Post, discover_feed_url, fetch_all
+from .notify import SEND_INTERVAL, DeliveryError
+from .sources import RSS, Source, normalize
+from .store import Store
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class RunReport:
+    fetched: int = 0
+    new: int = 0
+    delivered: int = 0
+    failed_feeds: list[tuple[str, str]] = field(default_factory=list)
+    failed_sends: list[tuple[str, str]] = field(default_factory=list)
+
+    def summary(self) -> str:
+        bits = [f"{self.fetched} fetched", f"{self.new} new", f"{self.delivered} delivered"]
+        if self.failed_feeds:
+            bits.append(f"{len(self.failed_feeds)} feed error(s)")
+        if self.failed_sends:
+            bits.append(f"{len(self.failed_sends)} send error(s)")
+        return ", ".join(bits)
+
+
+def refresh(store: Store, report: RunReport | None = None) -> RunReport:
+    """Fetch every active source and record posts we have not seen before."""
+    report = report or RunReport()
+    sources = store.sources()
+    if not sources:
+        log.info("No sources configured.")
+        return report
+
+    posts, failures = fetch_all(sources)
+    report.fetched += len(posts)
+    report.failed_feeds.extend((s.display, err) for s, err in failures)
+
+    new_posts = _ingest(store, posts)
+    report.new += len(new_posts)
+
+    # A source we fetched successfully has had its whole current feed window
+    # recorded by guid, so its pre-2.0 title markers have done their job.
+    failed_ids = {s.id for s, _ in failures}
+    for source in sources:
+        if source.id not in failed_ids:
+            store.clear_legacy_marks(source.id)
+
+    log.info("Fetched %s posts from %s sources; %s new.", len(posts), len(sources), len(new_posts))
+    return report
+
+
+def _ingest(store: Store, posts: list[Post]) -> list[Post]:
+    """Record posts, respecting any pre-2.0 read markers still on file."""
+    marks = store.legacy_marks()
+    if not marks:
+        return store.ingest(posts)
+
+    already_read, unread = [], []
+    for post in posts:
+        source_marks = marks.get(post.source_id)
+        if source_marks and legacy_fingerprint(post.title) in source_marks:
+            already_read.append(post)
+        else:
+            unread.append(post)
+    if already_read:
+        store.ingest(already_read, mark_seen=True)
+        log.info("%s post(s) matched pre-2.0 read markers and were not re-queued.",
+                 len(already_read))
+    return store.ingest(unread)
+
+
+def deliver(store: Store, notifier, report: RunReport | None = None, limit: int = 50) -> RunReport:
+    """Send everything still pending.
+
+    Each post is marked delivered immediately after its own send succeeds, so a
+    crash halfway through never re-sends what already went out and never drops
+    what did not.
+    """
+    report = report or RunReport()
+    pending = store.pending_delivery(limit=limit)
+    if not pending:
+        return report
+
+    labels = {s.id: s.display for s in store.sources(active_only=False)}
+    log.info("Delivering %s pending post(s).", len(pending))
+
+    for index, post in enumerate(pending):
+        try:
+            notifier.send_post(post, labels.get(post.source_id))
+        except DeliveryError as exc:
+            log.error("Could not deliver %r: %s", post.title, exc)
+            report.failed_sends.append((post.title, str(exc)))
+            continue
+        store.mark_delivered([post.guid])
+        report.delivered += 1
+        if index + 1 < len(pending):
+            time.sleep(SEND_INTERVAL)
+    return report
+
+
+def run_once(store: Store, notifier, limit: int = 50) -> RunReport:
+    report = RunReport()
+    refresh(store, report)
+    deliver(store, notifier, report, limit=limit)
+    return report
+
+
+def legacy_fingerprint(title: str) -> str:
+    """The pre-2.0 read-marker: md5 of the post title.
+
+    Kept only so a migrating install can tell which posts in a feed the user had
+    already read. New read-tracking uses the feed's guid instead -- see store.py.
+    """
+    return hashlib.md5(title.encode("utf-8")).hexdigest()
+
+
+def add_source(
+    store: Store,
+    kind: str,
+    value: str,
+    backfill: bool = False,
+    known_fingerprints: set[str] | None = None,
+) -> tuple[Source, int, int]:
+    """Follow a new source. Returns ``(source, marked_seen, left_pending)``.
+
+    By default the posts already in the feed are recorded as seen, so following
+    a busy tag does not immediately push its ten-item backlog at you.
+
+    * ``backfill=True`` queues them for delivery instead.
+    * ``known_fingerprints`` carries pre-2.0 read markers: posts whose title
+      hash is in the set count as already read, and everything else in the feed
+      is treated as genuinely new. This is what preserves read state across the
+      JSON-to-SQLite migration.
+    """
+    if kind == RSS:
+        # Accept a homepage, not just a feed URL: resolve it before storing so
+        # the DB always holds something we can actually fetch.
+        _, value = normalize(kind, value)
+        value = discover_feed_url(value)
+    source = store.add_source(kind, value)
+    if known_fingerprints:
+        # Persisted before the fetch: if the feed 429s, the markers survive and
+        # the next run still knows which posts were already read.
+        store.set_legacy_marks(source.id, known_fingerprints)
+
+    posts, failures = fetch_all([source])
+    if failures:
+        log.warning("Added %s but its feed did not respond: %s", source.display, failures[0][1])
+        return source, 0, 0
+
+    if known_fingerprints:
+        already_read = [p for p in posts if legacy_fingerprint(p.title) in known_fingerprints]
+        unread = [p for p in posts if legacy_fingerprint(p.title) not in known_fingerprints]
+        seen = len(store.ingest(already_read, mark_seen=True))
+        pending = len(store.ingest(unread, mark_seen=False))
+        store.clear_legacy_marks(source.id)
+        return source, seen, pending
+
+    recorded = len(store.ingest(posts, mark_seen=not backfill))
+    return (source, 0, recorded) if backfill else (source, recorded, 0)

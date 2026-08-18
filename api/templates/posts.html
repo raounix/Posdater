@@ -3,214 +3,189 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Medium Feed Viewer</title>
+  <title>Posdater — Unread</title>
   <style>
-    body {
-      font-family: Arial, sans-serif;
-      margin: 0;
-      padding: 0;
-      background: #f9f9f9;
-      color: #333;
+    :root {
+      --bg: #f6f7f9; --card: #fff; --fg: #1b1f24; --muted: #6b7280;
+      --line: #e3e6ea; --accent: #2563eb; --danger: #b91c1c; --ok: #15803d;
     }
-
-    .container {
-      max-width: 800px;
-      margin: auto;
-      padding: 20px;
-      background: #fff;
-    }
-
-    h1, h2 {
-      color: #2c3e50;
-    }
-
-    .post {
-      margin-bottom: 20px;
-      padding-bottom: 10px;
-      border-bottom: 1px solid #e0e0e0;
-    }
-
-    .post a {
-      font-size: 1.1em;
-      color: #3498db;
-      text-decoration: none;
-    }
-
-    .post a:hover {
-      text-decoration: underline;
-    }
-
-    .category {
-      font-size: 0.9em;
-      color: #777;
-    }
-
-    form {
-      margin-bottom: 20px;
-    }
-
-    input[type="text"] {
-      padding: 10px;
-      margin: 5px 0;
-      width: 100%;
-      max-width: 400px;
-      box-sizing: border-box;
-      border: 1px solid #ccc;
-      border-radius: 4px;
-    }
-
-    button {
-      padding: 10px 16px;
-      margin-top: 8px;
-      border: none;
-      background-color: #3498db;
-      color: white;
-      border-radius: 4px;
-      cursor: pointer;
-    }
-
-    button:hover {
-      background-color: #2980b9;
-    }
-
-    .message {
-      color: green;
-      font-size: 0.9em;
-      margin-top: 5px;
-    }
-
-    ul {
-      list-style-type: none;
-      padding: 0;
-    }
-
-    li {
-      margin-bottom: 10px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      flex-wrap: wrap;
-    }
-
-    hr {
-      margin: 40px 0 20px;
-      border: none;
-      border-top: 1px solid #ddd;
-    }
-
-    @media (max-width: 600px) {
-      button {
-        width: 100%;
-      }
-
-      li {
-        flex-direction: column;
-        align-items: flex-start;
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #14171a; --card: #1c2024; --fg: #e6e8ea; --muted: #9aa3ad;
+        --line: #2c3238; --accent: #60a5fa; --danger: #f87171; --ok: #4ade80;
       }
     }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--fg);
+           font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    .wrap { max-width: 820px; margin: 0 auto; padding: 24px 16px 64px; }
+    header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 4px; }
+    h1 { font-size: 1.5rem; margin: 0; }
+    h2 { font-size: 1rem; text-transform: uppercase; letter-spacing: .06em;
+         color: var(--muted); margin: 32px 0 12px; }
+    .count { color: var(--muted); font-size: .9rem; }
+    .bar { display: flex; gap: 8px; flex-wrap: wrap; margin: 16px 0; }
+    button { font: inherit; padding: 8px 14px; border: 1px solid var(--line);
+             border-radius: 7px; background: var(--card); color: var(--fg); cursor: pointer; }
+    button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+    button:disabled { opacity: .5; cursor: default; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.primary:hover:not(:disabled) { color: #fff; filter: brightness(1.1); }
+    button.link { border: none; background: none; color: var(--muted);
+                  padding: 4px 6px; font-size: .85rem; }
+    button.link:hover { color: var(--danger); }
+    .post { background: var(--card); border: 1px solid var(--line); border-radius: 9px;
+            padding: 14px 16px; margin-bottom: 10px; display: flex; gap: 12px;
+            align-items: flex-start; transition: opacity .2s; }
+    .post.done { opacity: .35; }
+    .post > div { flex: 1; min-width: 0; }
+    .post a { color: var(--fg); font-weight: 600; text-decoration: none; }
+    .post a:hover { color: var(--accent); text-decoration: underline; }
+    .meta { color: var(--muted); font-size: .85rem; margin-top: 4px; }
+    .empty { color: var(--muted); background: var(--card); border: 1px dashed var(--line);
+             border-radius: 9px; padding: 28px; text-align: center; }
+    form.add { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+    select, input[type=text] { font: inherit; padding: 8px 10px; border: 1px solid var(--line);
+                               border-radius: 7px; background: var(--card); color: var(--fg); }
+    input[type=text] { flex: 1; min-width: 220px; }
+    ul { list-style: none; padding: 0; margin: 0; }
+    li { display: flex; align-items: center; justify-content: space-between; gap: 10px;
+         padding: 9px 12px; background: var(--card); border: 1px solid var(--line);
+         border-radius: 7px; margin-bottom: 6px; }
+    li code { font-size: .85rem; color: var(--muted); }
+    #msg { min-height: 1.4em; font-size: .9rem; margin: 8px 0; }
+    #msg.err { color: var(--danger); } #msg.ok { color: var(--ok); }
   </style>
 </head>
 <body>
-  <div class="container">
-    <h1>Latest Medium Posts</h1>
+<div class="wrap">
+  <header>
+    <h1>Unread</h1>
+    <span class="count" id="count">{{ stats.unread }} unread · {{ stats.sources }} source(s)</span>
+  </header>
 
-    {% for post in posts %}
-      <div class="post">
-        <a href="{{ post.url }}" target="_blank">{{ post.title }}</a><br />
-        <span class="category">From: {{ post.category }}</span>
-      </div>
-    {% endfor %}
-
-    <hr />
-    <h2>Add a Topic</h2>
-    <form onsubmit="addTopic(event)">
-      <input type="text" id="topicInput" placeholder="Enter topic name" />
-      <button type="submit">Add Topic</button>
-      <div id="topicMsg" class="message"></div>
-    </form>
-
-    <h2>Current Topics</h2>
-    <ul id="topicList">
-      {% for topic in topics %}
-        <li>
-          {{ topic }}
-          <button onclick="removeTopic('{{ topic }}')">Remove</button>
-        </li>
-      {% endfor %}
-    </ul>
-
-    <hr />
-    <h2>Add a Medium Account</h2>
-    <form onsubmit="addAccount(event)">
-      <input type="text" id="accountInput" placeholder="Enter @username" />
-      <button type="submit">Add Account</button>
-      <div id="accountMsg" class="message"></div>
-    </form>
-
-    <h2>Current Accounts</h2>
-    <ul id="accountList">
-      {% for account in accounts %}
-        <li>
-          {{ account }}
-          <button onclick="removeAccount('{{ account }}')">Remove</button>
-        </li>
-      {% endfor %}
-    </ul>
+  <div class="bar">
+    <button class="primary" id="refresh">Check feeds</button>
+    <button id="readAll" {% if not posts %}disabled{% endif %}>Mark all read</button>
   </div>
+  <div id="msg"></div>
 
-  <script>
-    async function addTopic(event) {
-      event.preventDefault();
-      const value = document.getElementById("topicInput").value;
-      const msg = document.getElementById("topicMsg");
-      msg.textContent = "Adding...";
-      const res = await fetch("/add-topic", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ value })
-      });
-      const result = await res.json();
-      msg.textContent = res.ok ? result.message : result.detail;
-      if (res.ok) setTimeout(() => location.reload(), 1000);
-    }
+  {% if posts %}
+    <div id="posts">
+      {# guid/url/title come from remote feeds; Jinja autoescaping handles them, and
+         nothing is interpolated into JavaScript -- handlers read data-* attributes. #}
+      {% for post in posts %}
+        <article class="post" data-guid="{{ post.guid }}">
+          <div>
+            <a href="{{ post.url }}" target="_blank" rel="noopener noreferrer">{{ post.title }}</a>
+            <div class="meta">
+              {% if post.author %}{{ post.author }} · {% endif %}
+              {% if post.published %}{{ post.published[:10] }} · {% endif %}
+              {{ post.source_kind or 'unknown' }}{% if post.source_value %}/{{ post.source_value }}{% endif %}
+            </div>
+          </div>
+          <button class="link js-read" title="Mark read">✓ read</button>
+        </article>
+      {% endfor %}
+    </div>
+  {% else %}
+    <div class="empty" id="posts">Nothing unread. Hit <strong>Check feeds</strong> to look for new posts.</div>
+  {% endif %}
 
-    async function addAccount(event) {
-      event.preventDefault();
-      const value = document.getElementById("accountInput").value;
-      const msg = document.getElementById("accountMsg");
-      msg.textContent = "Adding...";
-      const res = await fetch("/add-account", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ value })
-      });
-      const result = await res.json();
-      msg.textContent = res.ok ? result.message : result.detail;
-      if (res.ok) setTimeout(() => location.reload(), 1000);
-    }
+  <h2>Following</h2>
+  <form class="add" id="addForm">
+    <select id="kind">
+      {% for key, label in kinds.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}
+    </select>
+    <input type="text" id="value" placeholder="@handle, tag, UC… channel id, or a site URL" required />
+    <button type="submit">Follow</button>
+  </form>
 
-    async function removeTopic(value) {
-      const res = await fetch("/remove-topic", {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ value })
-      });
-      const result = await res.json();
-      alert(result.message || result.detail);
-      if (res.ok) location.reload();
-    }
+  <ul id="sources">
+    {% for source in sources %}
+      <li data-id="{{ source.id }}">
+        <span><strong>{{ source.value }}</strong> <code>{{ source.kind }}</code></span>
+        <button class="link js-unfollow">remove</button>
+      </li>
+    {% endfor %}
+  </ul>
+</div>
 
-    async function removeAccount(value) {
-      const res = await fetch("/remove-account", {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ value })
-      });
-      const result = await res.json();
-      alert(result.message || result.detail);
-      if (res.ok) location.reload();
+<script>
+  const msg = document.getElementById("msg");
+  const say = (text, kind = "") => { msg.textContent = text; msg.className = kind; };
+
+  async function call(url, options = {}) {
+    const res = await fetch(url, {
+      headers: { "Content-Type": "application/json" },
+      ...options,
+    });
+    let body = {};
+    try { body = await res.json(); } catch { /* empty body is fine */ }
+    if (!res.ok) throw new Error(body.detail || `HTTP ${res.status}`);
+    return body;
+  }
+
+  document.getElementById("refresh").addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    say("Checking feeds…");
+    try {
+      const result = await call("/api/refresh", { method: "POST" });
+      const errors = result.errors?.length ? ` (${result.errors.length} feed error(s))` : "";
+      say(`${result.new} new post(s) from ${result.fetched} fetched${errors}.`, "ok");
+      if (result.new > 0) setTimeout(() => location.reload(), 800);
+    } catch (err) {
+      say(err.message, "err");
+    } finally {
+      button.disabled = false;
     }
-  </script>
+  });
+
+  document.getElementById("readAll").addEventListener("click", async () => {
+    try {
+      await call("/api/read-all", { method: "POST" });
+      location.reload();
+    } catch (err) { say(err.message, "err"); }
+  });
+
+  // Delegated: the guid never touches JavaScript source, it is read from the DOM.
+  document.getElementById("posts").addEventListener("click", async (event) => {
+    const button = event.target.closest(".js-read");
+    if (!button) return;
+    const article = button.closest(".post");
+    try {
+      await call("/api/read", { method: "POST", body: JSON.stringify({ guids: [article.dataset.guid] }) });
+      article.classList.add("done");
+      button.disabled = true;
+      const counter = document.getElementById("count");
+      const left = document.querySelectorAll(".post:not(.done)").length;
+      counter.textContent = counter.textContent.replace(/^\d+ unread/, `${left} unread`);
+    } catch (err) { say(err.message, "err"); }
+  });
+
+  document.getElementById("sources").addEventListener("click", async (event) => {
+    const button = event.target.closest(".js-unfollow");
+    if (!button) return;
+    const item = button.closest("li");
+    try {
+      await call(`/api/sources/${encodeURIComponent(item.dataset.id)}`, { method: "DELETE" });
+      item.remove();
+    } catch (err) { say(err.message, "err"); }
+  });
+
+  document.getElementById("addForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const kind = document.getElementById("kind").value;
+    const value = document.getElementById("value").value.trim();
+    if (!value) return;
+    say("Adding…");
+    try {
+      const result = await call("/api/sources", { method: "POST", body: JSON.stringify({ kind, value }) });
+      say(`Following ${result.display} — ${result.seeded} existing post(s) marked as seen.`, "ok");
+      setTimeout(() => location.reload(), 900);
+    } catch (err) { say(err.message, "err"); }
+  });
+</script>
 </body>
 </html>

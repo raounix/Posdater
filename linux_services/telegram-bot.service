@@ -1,12 +1,25 @@
+# Daemon mode: the process stays up and polls on its own schedule.
+# Prefer posdater.timer instead -- it survives reboots, logs each run
+# separately, and does not need the process to stay alive.
+#
+# NOTE: the old version of this file pointed at /home/dev/Postdater (misspelled)
+# and the bot then resolved its config to ../env_files/, i.e. outside the repo.
+# All paths in the application are now absolute, derived from the package
+# location, so only WorkingDirectory/ExecStart below need to be correct.
+
 [Unit]
-Description=Posdater Bot
-After=network.target
+Description=Posdater Bot (daemon)
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/dev/Postdater
-ExecStart=/usr/bin/python3 services/telegram_bot.py
+User=dev
+WorkingDirectory=/home/dev/Posdater
+ExecStart=/usr/bin/python3 /home/dev/Posdater/services/telegram_bot.py
 Restart=always
+RestartSec=30
+NoNewPrivileges=true
 
 [Install]
 WantedBy=multi-user.target
