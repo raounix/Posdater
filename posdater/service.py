@@ -7,9 +7,10 @@ import logging
 import time
 from dataclasses import dataclass, field
 
-from .feeds import Post, discover_feed_url, fetch_all
+from .feeds import FeedError, Post, discover_feed_url, fetch, fetch_all
 from . import config
-from .notify import DeliveryError
+from .lock import delivery_lock
+from .notify import AmbiguousDelivery, DeliveryError
 from .sources import RSS, Source, normalize
 from .store import Store
 
@@ -115,6 +116,49 @@ def _ingest(store: Store, posts: list[Post], marks: dict[int, set[str]] | None =
     return store.ingest(unread)
 
 
+def refresh_source(store: Store, source_id: int,
+                   on_new=None) -> tuple[Source | None, RunReport]:
+    """Check exactly one source.
+
+    Deliberately calls :func:`~posdater.feeds.fetch` rather than ``fetch_all``:
+    ``fetch_all`` resets the per-host circuit breaker for a whole pass, and a
+    one-off refresh firing during a full run would wipe that state halfway
+    through. Everything else -- dedup, legacy markers, failure tracking, the
+    rotation clock -- behaves exactly as it does in a full pass.
+    """
+    report = RunReport()
+    source = store.source_by_id(source_id)
+    if source is None:
+        return None, report
+
+    error = None
+    posts: list[Post] = []
+    try:
+        posts = fetch(source)
+    except FeedError as exc:
+        error = str(exc)
+        log.warning("%s: %s", source.display, exc)
+    except Exception as exc:  # noqa: BLE001 - a bad feed must not take the app down
+        error = repr(exc)
+        log.exception("%s: unexpected failure", source.display)
+
+    report.fetched = len(posts)
+    if posts:
+        fresh = _ingest(store, posts, store.legacy_marks())
+        report.new = len(fresh)
+        if fresh and on_new:
+            on_new(fresh)
+
+    if error is None:
+        store.clear_legacy_marks(source.id)
+    else:
+        report.failed_feeds.append((source.display, error))
+
+    store.touch_sources([source.id])
+    store.record_outcome(source.id, error)
+    return source, report
+
+
 def deliver(
     store: Store,
     notifier,
@@ -123,6 +167,7 @@ def deliver(
     interval: float | None = None,
     on_send=None,
     max_age_days: int | None = None,
+    lock: bool = True,
 ) -> RunReport:
     """Send everything still pending.
 
@@ -130,10 +175,19 @@ def deliver(
     crash halfway through never re-sends what already went out and never drops
     what did not.
 
+    Held under an exclusive lock: the flag is written after the send, so two
+    overlapping runs (a timer firing during a manual one) would otherwise both
+    read the same pending rows and send every post twice. A second run raises
+    :class:`~posdater.lock.AlreadyRunning` rather than queueing.
+
     ``on_send(done, total, post, error)`` fires per message. Telegram caps a
     channel at roughly 20 messages a minute, so a full batch of 50 spends over
     two minutes pacing itself -- long enough that silence looks like a hang.
     """
+    if lock:
+        with delivery_lock():
+            return deliver(store, notifier, report, limit, interval,
+                           on_send, max_age_days, lock=False)
     report = report or RunReport()
     interval = config.SEND_INTERVAL if interval is None else interval
     max_age_days = config.MAX_POST_AGE_DAYS if max_age_days is None else max_age_days
@@ -156,6 +210,14 @@ def deliver(
         error = None
         try:
             notifier.send_post(post, labels.get(post.source_id))
+        except AmbiguousDelivery as exc:
+            # Might already be in the channel. Mark it delivered so the next run
+            # cannot post it a second time, and say so rather than counting it
+            # as a clean send.
+            store.mark_delivered([post.guid])
+            error = str(exc)
+            log.warning("Uncertain delivery of %r: %s", post.title, exc)
+            report.failed_sends.append((post.title, f"uncertain: {error}"))
         except DeliveryError as exc:
             error = str(exc)
             log.error("Could not deliver %r: %s", post.title, exc)

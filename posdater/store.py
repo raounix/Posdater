@@ -422,6 +422,17 @@ class Store:
                 "UPDATE posts SET read=0, delivered=0 WHERE source_id=?", (source_id,)
             ).rowcount
 
+    def source_by_id(self, source_id: int) -> Source | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, kind, value, label, active FROM sources WHERE id=?",
+                (source_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return Source(kind=row["kind"], value=row["value"], id=row["id"],
+                      label=row["label"], active=bool(row["active"]))
+
     def find_source(self, kind: str, value: str) -> Source | None:
         kind, value = normalize(kind, value)
         with self._connect() as conn:

@@ -29,6 +29,16 @@ class DeliveryError(RuntimeError):
     """A message could not be delivered after all retries."""
 
 
+class AmbiguousDelivery(DeliveryError):
+    """The message may or may not have reached the channel.
+
+    Raised when Telegram accepted the request but the reply never arrived.
+    Callers should mark the post delivered rather than retry: a duplicate in
+    the channel is worse than a post that might have been missed, and there is
+    no way to ask Telegram which happened.
+    """
+
+
 def format_post(post: Post, source_label: str | None = None) -> str:
     """Render a post as Telegram HTML: a titled link, plus author and origin."""
     parts = [f'<a href="{html.escape(post.url, quote=True)}">{html.escape(post.title)}</a>']
@@ -94,7 +104,17 @@ class TelegramNotifier:
                             exc, wait, attempt, MAX_ATTEMPTS)
                 time.sleep(wait)
                 delay *= 2
+            except requests.ReadTimeout as exc:
+                # The request reached Telegram; only the reply went missing. It
+                # may well have posted to the channel already, and sendMessage
+                # has no idempotency key -- retrying is how you get the same
+                # post twice. Treat it as delivered-unknown and move on.
+                raise AmbiguousDelivery(
+                    f"no reply from Telegram after the message was sent: {exc}"
+                ) from exc
             except requests.RequestException as exc:
+                # Connection refused, DNS failure, TLS error: the request never
+                # landed, so a retry cannot duplicate anything.
                 if attempt == MAX_ATTEMPTS:
                     raise DeliveryError(f"network failure: {exc}") from exc
                 log.warning("Telegram network error: %s -- retrying in %ss", exc, delay)

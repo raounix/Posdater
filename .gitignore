@@ -168,3 +168,6 @@ db/*.sqlite3
 db/*.sqlite3-wal
 db/*.sqlite3-shm
 env_files/telegram.json
+
+# delivery lock (created at runtime)
+*.delivery.lock

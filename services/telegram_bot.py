@@ -28,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from posdater import config, service  # noqa: E402
 from posdater.config import ConfigError  # noqa: E402
+from posdater.lock import AlreadyRunning  # noqa: E402
 from posdater.notify import ConsoleNotifier, TelegramNotifier  # noqa: E402
 from posdater.store import Store  # noqa: E402
 
@@ -43,7 +44,13 @@ def _handle_signal(signum, _frame) -> None:
 
 
 def cycle(store: Store, notifier, batch: int | None = None) -> None:
-    report = service.run_once(store, notifier, batch=batch)
+    try:
+        report = service.run_once(store, notifier, batch=batch)
+    except AlreadyRunning as exc:
+        # A manual run is in progress. Standing down is correct: the next tick
+        # picks up whatever is left, and nothing gets sent twice.
+        log.info("%s", exc)
+        return
     log.info("Cycle complete: %s", report.summary())
     for name, error in report.failed_feeds:
         log.warning("feed %s: %s", name, error)

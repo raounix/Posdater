@@ -16,6 +16,8 @@ from posdater import feeds, listener, service, sources
 from posdater.service import legacy_fingerprint
 from posdater.feeds import Post, parse
 from posdater.notify import format_post
+from posdater.lock import AlreadyRunning
+from posdater.notify import AmbiguousDelivery, DeliveryError
 from posdater.sources import InvalidSource, Source, normalize
 from posdater.store import Store
 
@@ -532,6 +534,102 @@ class TestTelegramCallbacks(unittest.TestCase):
         service.deliver(self.store, Sink(), limit=5, interval=0)
         self.assertEqual(self.store.pending_count(), 0)
         self.assertEqual(self.store.stats()["unread"], 1)
+
+
+class TestNoDoubleDelivery(unittest.TestCase):
+    """A post must never reach the channel twice."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = Store(Path(self._tmp.name) / "t.sqlite3")
+        self.src = self.store.add_source("medium_tag", "python")
+        self.store.ingest([
+            Post(f"g{i}", f"Post {i}", f"https://x.test/{i}", None, None, self.src.id)
+            for i in range(5)
+        ])
+        self.sent = []
+        outer = self
+
+        class Recorder:
+            def send_post(self, post, label=None):
+                outer.sent.append(post.guid)
+
+        self.notifier = Recorder()
+
+    def test_running_twice_sends_nothing_the_second_time(self):
+        service.deliver(self.store, self.notifier, limit=50, interval=0)
+        count = len(self.sent)
+        service.deliver(self.store, self.notifier, limit=50, interval=0)
+        self.assertEqual(len(self.sent), count)
+
+    def test_a_crash_mid_run_does_not_resend_what_went_out(self):
+        outer = self
+
+        class Crashes:
+            def send_post(self, post, label=None):
+                if len(outer.sent) == 2:
+                    raise KeyboardInterrupt("simulated crash")
+                outer.sent.append(post.guid)
+
+        with self.assertRaises(KeyboardInterrupt):
+            service.deliver(self.store, Crashes(), limit=50, interval=0)
+        before = list(self.sent)
+        service.deliver(self.store, self.notifier, limit=50, interval=0)
+        self.assertEqual(set(before) & set(self.sent[len(before):]), set())
+
+    def test_two_concurrent_runs_do_not_both_send(self):
+        """The flag is written after the send, so the read-send window must be locked."""
+        import threading
+        gate = threading.Barrier(2)
+        guard = threading.Lock()
+        skipped = []
+        outer = self
+
+        class Slow:
+            def send_post(self, post, label=None):
+                with guard:
+                    outer.sent.append(post.guid)
+
+        def worker():
+            gate.wait()
+            try:
+                service.deliver(outer.store, Slow(), limit=50, interval=0)
+            except AlreadyRunning:
+                skipped.append(True)
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(sorted(self.sent), sorted(set(self.sent)))
+        self.assertEqual(len(skipped), 1)
+
+    def test_a_lost_reply_is_not_retried_into_a_duplicate(self):
+        """Telegram got the message; only the response vanished. Retrying duplicates it."""
+        calls = []
+
+        class LostReply:
+            def send_post(self, post, label=None):
+                calls.append(post.guid)
+                raise AmbiguousDelivery("no reply from Telegram")
+
+        report = service.deliver(self.store, LostReply(), limit=50, interval=0)
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(self.store.pending_count(), 0)   # never offered again
+        self.assertEqual(report.delivered, 0)             # not counted as clean
+        self.assertEqual(len(report.failed_sends), 5)
+        self.assertTrue(all("uncertain" in msg for _, msg in report.failed_sends))
+
+    def test_a_refused_connection_leaves_the_post_queued(self):
+        class Refused:
+            def send_post(self, post, label=None):
+                raise DeliveryError("connection refused")
+
+        service.deliver(self.store, Refused(), limit=50, interval=0)
+        self.assertEqual(self.store.pending_count(), 5)   # will be retried
 
 
 class TestFormatting(unittest.TestCase):

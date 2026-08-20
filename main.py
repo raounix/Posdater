@@ -14,6 +14,7 @@ import sys
 from posdater import config, listener, migrate, service
 from posdater.config import ConfigError
 from posdater.feeds import FeedError
+from posdater.lock import AlreadyRunning
 from posdater.notify import ConsoleNotifier, TelegramNotifier
 from posdater.progress import SendProgress, Spinner, TerminalProgress
 from posdater.sources import (
@@ -154,10 +155,15 @@ def cmd_run(store: Store, args) -> int:
 
     bar = TerminalProgress()
     sending = SendProgress()
-    report = service.run_once(store, notifier, limit=args.limit,
-                              batch=getattr(args, "batch", None),
-                              on_progress=bar, on_new=bar.on_new, on_send=sending,
-                              max_age_days=cutoff)
+    try:
+        report = service.run_once(store, notifier, limit=args.limit,
+                                  batch=getattr(args, "batch", None),
+                                  on_progress=bar, on_new=bar.on_new, on_send=sending,
+                                  max_age_days=cutoff)
+    except AlreadyRunning as exc:
+        bar.finish()
+        print(f"{exc}", file=sys.stderr)
+        return 1
     bar.finish()
     sending.finish()
     print(report.summary())

@@ -69,8 +69,21 @@ sudo cp linux_services/posdater.{service,timer} /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now posdater.timer
 ```
 
+### Nothing is sent twice
+
 A post is marked delivered only after Telegram confirms the send, so a crash
-mid-run redelivers nothing and drops nothing.
+mid-run redelivers nothing and drops nothing. Two further cases are handled:
+
+* **Overlapping runs.** The delivered flag is written *after* the send, so a
+  timer firing while you are in the interactive menu would otherwise have both
+  processes read the same queue and send everything twice. Delivery is held
+  under an exclusive file lock; the second run steps aside and the next tick
+  picks up what is left.
+* **A lost reply.** If Telegram accepts the message but the response never
+  arrives, the post may already be in the channel — and `sendMessage` has no
+  idempotency key, so retrying is exactly how you get a duplicate. That case is
+  marked delivered and reported as *uncertain* rather than retried. A refused
+  connection is different: nothing was sent, so it stays queued and is retried.
 
 ### Closing the loop: Mark read from Telegram
 
