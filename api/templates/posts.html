@@ -81,6 +81,23 @@
     .filters button:hover { background:var(--panel); color:var(--fg); }
     .filters button.active { background:var(--accent-soft); color:var(--accent); font-weight:600; }
     .filters .n { font-size:.78rem; opacity:.8; font-variant-numeric:tabular-nums; }
+    .filters li { display:flex; align-items:center; gap:2px; }
+    .filters li > button[data-source] { flex:1; min-width:0; }
+    /* One-source refresh. Hidden until hover on a pointer device; always shown
+       on touch, where there is no hover to reveal it. */
+    /* `.filters button` sets width:100%, which as a flex-basis would let this
+       swallow the row and squeeze the name to nothing. Keep it intrinsic. */
+    .filters .one { flex:0 0 auto; width:auto; border:none; background:none;
+                    color:var(--faint); padding:5px 7px; border-radius:6px;
+                    font-size:.9rem; line-height:1; justify-content:center;
+                    opacity:0; transition:opacity .12s, color .12s; }
+    .filters li:hover .one, .filters .one:focus-visible { opacity:1; }
+    @media (hover:none) { .filters .one { opacity:1; } }
+    .filters .one:hover:not(:disabled) { color:var(--accent); background:var(--panel); }
+    .filters .one.spinning { opacity:1; color:var(--accent);
+                             animation:spin .8s linear infinite; }
+    .filters .one.failed { opacity:1; color:var(--danger); }
+    @keyframes spin { to { transform:rotate(360deg); } }
     .src-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
     .addbox { background:var(--panel); border:1px solid var(--line);
               border-radius:var(--radius); padding:12px; }
@@ -197,9 +214,13 @@
         <span class="src-name">All sources</span><span class="n" id="allCount">{{ stats.unread }}</span>
       </button></li>
       {% for s in sources %}
-        <li><button data-source="{{ s.id }}" title="{{ s.kind }}: {{ s.value }}">
-          <span class="src-name">{{ s.value }}</span><span class="n">{{ s.unread }}</span>
-        </button></li>
+        <li>
+          <button data-source="{{ s.id }}" title="{{ s.kind }}: {{ s.value }}">
+            <span class="src-name">{{ s.value }}</span><span class="n">{{ s.unread }}</span>
+          </button>
+          <button class="one" data-refresh="{{ s.id }}"
+                  title="Check only {{ s.value }}" aria-label="Check only {{ s.value }}">↻</button>
+        </li>
       {% endfor %}
     </ul>
 
@@ -387,11 +408,11 @@ async function refreshSidebar() {
     const byId = new Map(sources.map(s => [String(s.id), s.unread]));
     document.querySelectorAll("#filters button[data-source]").forEach(b => {
       const id = b.dataset.source;
-      if (id) {
-        const n = byId.get(id);
-        if (n === undefined) b.parentElement.remove();
-        else b.querySelector(".n").textContent = n;
-      }
+      if (!id) return;
+      const n = byId.get(id);
+      // Only the count text is rewritten, so the row keeps its refresh button.
+      if (n === undefined) b.parentElement.remove();
+      else b.querySelector(".n").textContent = n;
     });
   } catch { /* sidebar is cosmetic */ }
 }
@@ -497,7 +518,43 @@ document.querySelectorAll(".seg button").forEach(b => b.addEventListener("click"
   load({ skeleton: true });
 }));
 
+/* ---------- refresh one source ---------- */
+async function refreshOneSource(id, button) {
+  if (button.disabled) return;
+  button.disabled = true;
+  button.classList.remove("failed");
+  button.classList.add("spinning");
+  try {
+    const r = await api(`/api/sources/${encodeURIComponent(id)}/refresh`, { method: "POST" });
+    if (r.error) {
+      button.classList.add("failed");
+      button.title = r.error;
+      toast(`${r.display}: ${r.error}`, true);
+    } else {
+      toast(r.new ? `${r.new} new from ${r.display}` : `Nothing new from ${r.display}`);
+    }
+    const before = new Set(state.posts.map(p => p.guid));
+    await Promise.all([load(), refreshSidebar()]);
+    if (r.new) {
+      const fresh = new Set(state.posts.filter(p => !before.has(p.guid)).map(p => p.guid));
+      if (fresh.size) renderList(state.posts, fresh);
+    }
+  } catch (err) {
+    button.classList.add("failed");
+    toast(err.message, true);
+  } finally {
+    button.classList.remove("spinning");
+    button.disabled = false;
+  }
+}
+
 $("filters").addEventListener("click", (e) => {
+  const one = e.target.closest("button[data-refresh]");
+  if (one) {
+    e.stopPropagation();          // check the source; do not also switch the filter
+    refreshOneSource(one.dataset.refresh, one);
+    return;
+  }
   const b = e.target.closest("button[data-source]");
   if (!b) return;
   document.querySelectorAll("#filters button").forEach(x => x.classList.remove("active"));
@@ -579,6 +636,23 @@ function sourceRow(src) {
   const acts = document.createElement("div");
   acts.className = "acts";
 
+  const check = document.createElement("button");
+  check.textContent = "↻ Check";
+  check.title = "Fetch just this source now";
+  check.addEventListener("click", async () => {
+    check.disabled = true;
+    check.textContent = "Checking…";
+    try {
+      const r = await api(`/api/sources/${src.id}/refresh`, { method: "POST" });
+      toast(r.error ? `${r.display}: ${r.error}`
+                    : (r.new ? `${r.new} new from ${r.display}`
+                             : `Nothing new from ${r.display}`), !!r.error);
+      if (r.new) nums.textContent = `${src.unread + r.new}/${src.total + r.new}`;
+      await Promise.all([load(), refreshSidebar()]);
+    } catch (err) { toast(err.message, true); }
+    finally { check.disabled = false; check.textContent = "↻ Check"; }
+  });
+
   const reread = document.createElement("button");
   reread.textContent = "↺ Re-read";
   reread.title = "Mark this source's posts unread again";
@@ -630,7 +704,7 @@ function sourceRow(src) {
     }
   });
 
-  acts.append(reread, remove);
+  acts.append(check, reread, remove);
   row.append(name, nums, acts);
   return row;
 }

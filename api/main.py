@@ -133,6 +133,21 @@ def remove_source(source_id: int):
     return {"message": "Unfollowed."}
 
 
+@app.post("/api/sources/{source_id}/refresh")
+def refresh_one_source(source_id: int):
+    """Check a single feed. Fast enough to answer inline, unlike a full pass."""
+    source, report = service.refresh_source(store, source_id)
+    if source is None:
+        raise HTTPException(status_code=404, detail="No such source.")
+    return {
+        "id": source.id,
+        "display": source.display,
+        "fetched": report.fetched,
+        "new": report.new,
+        "error": report.failed_feeds[0][1] if report.failed_feeds else None,
+    }
+
+
 @app.post("/api/sources/{source_id}/backfill")
 def backfill_source(source_id: int):
     """Treat a source's posts as new again."""

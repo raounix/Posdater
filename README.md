@@ -128,6 +128,10 @@ uvicorn api.main:app --host 127.0.0.1 --port 8000
   Press `/` to jump to the box, `Escape` to clear.
 - **Filter** by source from the sidebar, each showing its unread count, and
   switch between Unread and All.
+- **Check one source** without a full pass: hover a source in the sidebar and
+  hit ↻ (always visible on touch). Handy when you know one account just posted
+  and don't want to wait out all 30-odd feeds. The same action is in the
+  Manage dialog as *↻ Check*.
 - **Manage** what you follow: the sidebar's *Manage* link opens a dialog
   grouping every source by kind, with its unread/total counts and when it was
   last checked. Each row can **Unfollow** (two clicks — the first arms it, and
