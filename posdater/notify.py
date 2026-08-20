@@ -50,11 +50,11 @@ class TelegramNotifier:
         self._chat_id = chat_id
         self._session = requests.Session()
 
-    def _call(self, method: str, payload: dict) -> dict:
+    def _call(self, method: str, payload: dict, timeout: float | None = None) -> dict:
         response = self._session.post(
             API.format(token=self._token, method=method),
             json=payload,
-            timeout=config.HTTP_TIMEOUT,
+            timeout=timeout or config.HTTP_TIMEOUT,
         )
         try:
             body = response.json()
@@ -70,20 +70,20 @@ class TelegramNotifier:
         """Verify the token. Returns the bot username."""
         return self._call("getMe", {}).get("username", "?")
 
-    def send(self, text: str) -> None:
+    def send(self, text: str, reply_markup: dict | None = None) -> None:
         """Send one message, retrying on rate limits and transient failures."""
         delay = 2.0
+        payload = {
+            "chat_id": self._chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": False,
+        }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
         for attempt in range(1, MAX_ATTEMPTS + 1):
             try:
-                self._call(
-                    "sendMessage",
-                    {
-                        "chat_id": self._chat_id,
-                        "text": text,
-                        "parse_mode": "HTML",
-                        "disable_web_page_preview": False,
-                    },
-                )
+                self._call("sendMessage", payload)
                 return
             except TelegramAPIError as exc:
                 if not exc.retryable or attempt == MAX_ATTEMPTS:
@@ -102,7 +102,56 @@ class TelegramNotifier:
                 delay *= 2
 
     def send_post(self, post: Post, source_label: str | None = None) -> None:
-        self.send(format_post(post, source_label))
+        markup = None
+        if post.row_id is not None:
+            # callback_data is capped at 64 bytes, hence the row id rather than
+            # the guid. Tapping this is what closes the loop between reading in
+            # Telegram and the post still showing as unread in the web UI.
+            markup = {"inline_keyboard": [[
+                {"text": "✓ Mark read", "callback_data": f"r:{post.row_id}"},
+            ]]}
+        self.send(format_post(post, source_label), reply_markup=markup)
+
+    # ------------------------------------------------------------- callbacks
+
+    def poll_once(self, offset: int | None, timeout: int = 25) -> tuple[list[dict], int | None]:
+        """Long-poll for callback taps.
+
+        Returns ``(callback_queries, next_offset)``. Telegram only drops an
+        update once you acknowledge it with a higher offset, so the caller
+        persists ``next_offset`` and a restart never replays or loses a tap.
+        """
+        payload = {"timeout": timeout, "allowed_updates": ["callback_query"]}
+        if offset is not None:
+            payload["offset"] = offset
+        try:
+            updates = self._call("getUpdates", payload, timeout=timeout + 10)
+        except TelegramAPIError as exc:
+            raise DeliveryError(str(exc)) from exc
+
+        queries, highest = [], offset
+        for update in updates:
+            highest = update["update_id"] + 1
+            if "callback_query" in update:
+                queries.append(update["callback_query"])
+        return queries, highest
+
+    def answer_callback(self, callback_id: str, text: str = "") -> None:
+        """Clear the spinner on the tapped button."""
+        try:
+            self._call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text[:200]})
+        except TelegramAPIError as exc:
+            log.warning("answerCallbackQuery failed: %s", exc)
+
+    def strike_message(self, chat_id, message_id: int) -> None:
+        """Drop the button and grey the message, so the chat shows what is done."""
+        try:
+            self._call("editMessageReplyMarkup", {
+                "chat_id": chat_id, "message_id": message_id,
+                "reply_markup": {"inline_keyboard": [[{"text": "✓ read", "callback_data": "noop"}]]},
+            })
+        except TelegramAPIError as exc:
+            log.debug("editMessageReplyMarkup failed: %s", exc)
 
 
 class TelegramAPIError(RuntimeError):

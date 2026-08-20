@@ -33,6 +33,16 @@ SEND_INTERVAL = float(os.environ.get("POSDATER_SEND_INTERVAL", "3"))
 # POSDATER_SEED_NEW_SOURCES=0 if you would rather read that backlog yourself.
 SEED_NEW_SOURCES = os.environ.get("POSDATER_SEED_NEW_SOURCES", "1") not in ("0", "false", "no")
 
+# Posts older than this are never sent -- they are marked delivered and
+# skipped. 0 disables the cutoff. Guards against a large backlog (a fresh
+# migration, or a bot that was down for a week) turning into an hour of
+# back-to-back Telegram messages.
+MAX_POST_AGE_DAYS = int(os.environ.get("POSDATER_MAX_POST_AGE_DAYS", "0"))
+
+# Warn when this many posts are queued; the backlog is probably not something
+# you actually want delivered one by one.
+BACKLOG_WARN_AT = int(os.environ.get("POSDATER_BACKLOG_WARN_AT", "100"))
+
 # How many sources a single pass checks. 0 means "all of them". Setting this
 # below your source count spreads the load: pair it with a shorter poll
 # interval so each source is still visited about as often, while the host sees

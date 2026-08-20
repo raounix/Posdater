@@ -11,7 +11,7 @@ import argparse
 import logging
 import sys
 
-from posdater import config, migrate, service
+from posdater import config, listener, migrate, service
 from posdater.config import ConfigError
 from posdater.feeds import FeedError
 from posdater.notify import ConsoleNotifier, TelegramNotifier
@@ -125,8 +125,11 @@ def cmd_unread(store: Store, args) -> int:
 
 
 def cmd_read(store: Store, args) -> int:
-    count = store.mark_all_read() if args.all else store.mark_read(args.guid)
-    print(f"Marked {count} post(s) read.")
+    keep = getattr(args, "keep_queued", False)
+    count = (store.mark_all_read(keep_queued=keep) if args.all
+             else store.mark_read(args.guid, keep_queued=keep))
+    tail = "" if keep else " They will not be sent to Telegram."
+    print(f"Marked {count} post(s) read.{tail}")
     return 0
 
 
@@ -139,11 +142,22 @@ def cmd_run(store: Store, args) -> int:
         except ConfigError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
+    pending = store.pending_count()
+    cutoff = getattr(args, "max_age_days", None)
+    if pending > config.BACKLOG_WARN_AT and not cutoff and not config.MAX_POST_AGE_DAYS:
+        minutes = pending * config.SEND_INTERVAL / 60
+        print(f"Note: {pending} post(s) are queued -- about {minutes:.0f} minutes of "
+              f"messages at {config.SEND_INTERVAL:g}s apart.\n"
+              f"  Send only recent ones:  main.py run --max-age-days 7\n"
+              f"  Or drop the backlog:    main.py skip-backlog --older-than 7\n",
+              file=sys.stderr)
+
     bar = TerminalProgress()
     sending = SendProgress()
     report = service.run_once(store, notifier, limit=args.limit,
                               batch=getattr(args, "batch", None),
-                              on_progress=bar, on_new=bar.on_new, on_send=sending)
+                              on_progress=bar, on_new=bar.on_new, on_send=sending,
+                              max_age_days=cutoff)
     bar.finish()
     sending.finish()
     print(report.summary())
@@ -197,9 +211,82 @@ def cmd_backfill(store: Store, args) -> int:
     return 0
 
 
+def cmd_skip_backlog(store: Store, args) -> int:
+    """Clear the delivery queue without sending anything."""
+    before = store.pending_count()
+    if args.older_than:
+        count = store.skip_stale(args.older_than)
+        print(f"Skipped {count} post(s) older than {args.older_than} day(s); "
+              f"{before - count} still queued.")
+    else:
+        count = store.mark_delivered_all()
+        print(f"Skipped all {count} queued post(s). Nothing was sent.")
+    return 0
+
+
 def cmd_prune(store: Store, args) -> int:
     print(f"Removed {store.prune(keep_days=args.days)} old post(s).")
     return 0
+
+
+def cmd_listen(store: Store, args) -> int:
+    """Long-poll Telegram for taps on the Mark-read buttons."""
+    import signal
+
+    try:
+        notifier = TelegramNotifier()
+    except ConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    stopping = {"now": False}
+
+    def stop(signum, _frame):
+        stopping["now"] = True
+        print("\nStopping…", file=sys.stderr)
+
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+
+    logging.getLogger("posdater.listener").setLevel(logging.INFO)
+    print(f"Listening as @{notifier.check()}. Ctrl-C to stop.")
+    handled = listener.poll_forever(store, notifier, should_stop=lambda: stopping["now"],
+                                    timeout=args.timeout)
+    print(f"Handled {handled} tap(s).")
+    return 0
+
+
+def cmd_doctor(store: Store, args) -> int:
+    """Report sources that keep failing, and anything else obviously wrong."""
+    ailing = store.ailing_sources(threshold=args.threshold)
+    stats = store.stats()
+
+    print(f"Database : {store.path}")
+    print(f"Sources  : {stats['sources']} active")
+    print(f"Posts    : {stats['posts']} stored, {stats['unread']} unread, "
+          f"{stats['pending']} queued for delivery")
+    if stats["pending"] > config.BACKLOG_WARN_AT:
+        minutes = stats["pending"] * config.SEND_INTERVAL / 60
+        print(f"           ^ about {minutes:.0f} min of messages. "
+              f"`main.py skip-backlog --older-than 7` trims it.")
+
+    never = [s for s in store.source_counts() if not s["last_checked"]]
+    if never:
+        print(f"\nNever fetched ({len(never)}):")
+        for s in never[:10]:
+            print(f"  {s['kind']:12} {s['value']}")
+
+    if not ailing:
+        print(f"\nNo source has failed {args.threshold}+ times in a row.")
+        return 0
+
+    print(f"\nFailing {args.threshold}+ times in a row ({len(ailing)}):")
+    for s in ailing:
+        print(f"  {s['value']}  ({s['kind']}, {s['failures']} failures)")
+        print(f"    {(s['last_error'] or '')[:96]}")
+    print("\nA 404 usually means the account was renamed or deleted. Drop one with:")
+    print(f"  main.py remove {ailing[0]['kind']} {ailing[0]['value']}")
+    return 1
 
 
 def cmd_check(store: Store, args) -> int:
@@ -336,6 +423,8 @@ def build_parser() -> argparse.ArgumentParser:
     read = sub.add_parser("read", help="mark posts read")
     read.add_argument("guid", nargs="*")
     read.add_argument("--all", action="store_true")
+    read.add_argument("--keep-queued", action="store_true",
+                      help="still deliver these to Telegram even though they are read")
     read.set_defaults(func=cmd_read)
 
     run = sub.add_parser("run", help="fetch, then send anything pending to Telegram")
@@ -343,7 +432,19 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--limit", type=int, default=50)
     run.add_argument("--batch", type=int, metavar="N",
                      help="check only the N least-recently-checked sources")
+    run.add_argument("--max-age-days", type=int, metavar="N", default=None,
+                     help="never send posts older than N days; skip them instead")
     run.set_defaults(func=cmd_run)
+
+    skip = sub.add_parser(
+        "skip-backlog",
+        help="clear the delivery queue without sending",
+        description="Marks queued posts as delivered so they are never sent. "
+                    "They stay readable in the web UI and in `unread`.",
+    )
+    skip.add_argument("--older-than", type=int, metavar="N", default=None,
+                      help="only skip posts older than N days (default: skip everything queued)")
+    skip.set_defaults(func=cmd_skip_backlog)
 
     mig = sub.add_parser("migrate", help="import the old JSON files")
     mig.add_argument("--backfill", action="store_true")
@@ -364,6 +465,22 @@ def build_parser() -> argparse.ArgumentParser:
     prune.set_defaults(func=cmd_prune)
 
     sub.add_parser("check", help="verify database and Telegram credentials").set_defaults(func=cmd_check)
+
+    listen = sub.add_parser(
+        "listen",
+        help="handle taps on the Telegram Mark-read buttons",
+        description="Long-polls Telegram so that tapping 'Mark read' under a "
+                    "delivered post marks it read in the database too. Run it "
+                    "alongside the delivery timer.",
+    )
+    listen.add_argument("--timeout", type=int, default=25, metavar="S",
+                        help="long-poll timeout in seconds")
+    listen.set_defaults(func=cmd_listen)
+
+    doctor = sub.add_parser("doctor", help="report failing sources and queue health")
+    doctor.add_argument("--threshold", type=int, default=3, metavar="N",
+                        help="how many consecutive failures counts as broken")
+    doctor.set_defaults(func=cmd_doctor)
     return parser
 
 

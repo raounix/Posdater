@@ -21,11 +21,14 @@ class RunReport:
     fetched: int = 0
     new: int = 0
     delivered: int = 0
+    skipped: int = 0
     failed_feeds: list[tuple[str, str]] = field(default_factory=list)
     failed_sends: list[tuple[str, str]] = field(default_factory=list)
 
     def summary(self) -> str:
         bits = [f"{self.fetched} fetched", f"{self.new} new", f"{self.delivered} delivered"]
+        if self.skipped:
+            bits.append(f"{self.skipped} skipped as stale")
         if self.failed_feeds:
             bits.append(f"{len(self.failed_feeds)} feed error(s)")
         if self.failed_sends:
@@ -84,6 +87,10 @@ def refresh(store: Store, report: RunReport | None = None, batch: int | None = N
     # Advance the rotation for everything we attempted, successful or not.
     store.touch_sources(s.id for s in sources)
 
+    errors = {s.id: err for s, err in failures}
+    for source in sources:
+        store.record_outcome(source.id, errors.get(source.id))
+
     log.info("Fetched %s posts from %s sources; %s new.", len(posts), len(sources), report.new)
     return report
 
@@ -115,6 +122,7 @@ def deliver(
     limit: int = 50,
     interval: float | None = None,
     on_send=None,
+    max_age_days: int | None = None,
 ) -> RunReport:
     """Send everything still pending.
 
@@ -128,6 +136,15 @@ def deliver(
     """
     report = report or RunReport()
     interval = config.SEND_INTERVAL if interval is None else interval
+    max_age_days = config.MAX_POST_AGE_DAYS if max_age_days is None else max_age_days
+
+    # Drain anything too old to be worth a notification before picking a batch,
+    # so the cutoff applies to the whole queue and not just this run's slice.
+    if max_age_days > 0:
+        report.skipped += store.skip_stale(max_age_days)
+        if report.skipped:
+            log.info("Skipped %s post(s) older than %s day(s).", report.skipped, max_age_days)
+
     pending = store.pending_delivery(limit=limit)
     if not pending:
         return report
@@ -155,10 +172,11 @@ def deliver(
 
 def run_once(store: Store, notifier, limit: int = 50, interval: float | None = None,
              batch: int | None = None, on_progress=None, on_new=None,
-             on_send=None) -> RunReport:
+             on_send=None, max_age_days: int | None = None) -> RunReport:
     report = RunReport()
     refresh(store, report, batch=batch, on_progress=on_progress, on_new=on_new)
-    deliver(store, notifier, report, limit=limit, interval=interval, on_send=on_send)
+    deliver(store, notifier, report, limit=limit, interval=interval,
+            on_send=on_send, max_age_days=max_age_days)
     return report
 
 

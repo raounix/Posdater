@@ -29,7 +29,11 @@ python3 main.py fetch                            # check feeds, record what's ne
 python3 main.py unread                           # what you haven't read
 python3 main.py read --all
 python3 main.py run --dry-run                    # what would go to Telegram
+python3 main.py doctor                           # what is broken, what is queued
 ```
+
+Marking a post read also cancels its delivery — "read" means "don't push this
+at me". Pass `--keep-queued` if you want it read *and* still sent.
 
 By default, following a source records the posts already in its feed as read,
 so a busy tag doesn't dump its backlog on you. If you'd rather read that
@@ -67,6 +71,38 @@ sudo systemctl daemon-reload && sudo systemctl enable --now posdater.timer
 
 A post is marked delivered only after Telegram confirms the send, so a crash
 mid-run redelivers nothing and drops nothing.
+
+### Closing the loop: Mark read from Telegram
+
+Every delivered post carries a **✓ Mark read** button. Tapping it marks the
+post read in the database, so what you read in Telegram stops showing as unread
+in the web UI. That needs a process listening for the taps:
+
+```bash
+python3 main.py listen
+```
+
+Long-polls Telegram, survives restarts (the update offset is stored in the
+database, so no tap is replayed or lost), and runs as its own unit —
+`linux_services/posdater-listen.service` — alongside the delivery timer.
+Without it, delivery still works; the buttons just do nothing.
+
+### Don't let a backlog become an hour of notifications
+
+A fresh migration, or a bot that was down for a week, can leave hundreds of
+posts queued — at one message every few seconds that is a long stream of
+Telegram spam. `run` warns when the queue passes `POSDATER_BACKLOG_WARN_AT`,
+and there are two ways out:
+
+```bash
+python3 main.py run --max-age-days 7          # send recent posts, skip the rest
+python3 main.py skip-backlog --older-than 7   # drop the old ones outright
+python3 main.py skip-backlog                  # empty the queue entirely
+```
+
+Skipping only clears the *delivery* queue. The posts stay unread and readable
+in the web UI. Set `POSDATER_MAX_POST_AGE_DAYS` to apply the cutoff on every
+run, which is the sane setting for a timer.
 
 ## Web UI
 
@@ -128,6 +164,8 @@ Your original `db/medium.json` is left untouched.
 | `POSDATER_BATCH_SIZE` | `0` (all) | sources checked per pass; below your source count enables rotation |
 | `POSDATER_SEED_NEW_SOURCES` | `1` | mark a new source's existing posts as read; `0` keeps them unread |
 | `POSDATER_SEND_INTERVAL` | `3` | seconds between Telegram messages |
+| `POSDATER_MAX_POST_AGE_DAYS` | `0` (off) | never deliver posts older than this |
+| `POSDATER_BACKLOG_WARN_AT` | `100` | warn when this many posts are queued |
 | `POSDATER_POLL_INTERVAL` | `3600` | daemon-mode poll interval |
 
 ## Layout

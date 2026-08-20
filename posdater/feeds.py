@@ -118,6 +118,10 @@ class Post:
     author: str | None = None
     published: str | None = None  # ISO-8601 UTC
     source_id: int | None = None
+    # SQLite rowid, set only when the post was read back out of the store.
+    # Telegram callback_data is capped at 64 bytes and a fifth of the guids are
+    # longer than that, so the row id is what travels in an inline button.
+    row_id: int | None = None
 
 
 class FeedError(RuntimeError):
@@ -361,6 +365,21 @@ def _looks_like_feed(body: bytes) -> bool:
     return root.tag in ("rss", f"{ATOM}feed") or root.find("channel") is not None
 
 
+def _feed_entry_count(body: bytes) -> int:
+    """Entries in a feed body, or -1 if it is not a feed at all.
+
+    Used to break ties between candidate URLs: GitHub answers releases.atom
+    with a valid but *empty* feed for a repo that has no releases, and picking
+    that over its populated commits.atom would silence the source entirely.
+    """
+    if not _looks_like_feed(body):
+        return -1
+    try:
+        return len(parse(body))
+    except FeedError:
+        return 0
+
+
 def discover_feed_url(url: str, session: requests.Session | None = None) -> str:
     """Resolve a site URL to its feed URL.
 
@@ -393,10 +412,20 @@ def discover_feed_url(url: str, session: requests.Session | None = None) -> str:
             if found and _looks_like_feed(found):
                 return candidate
 
+    # A feed with entries always beats a valid-but-empty one.
+    empty_fallback = None
     for candidate in _candidate_paths(url):
         found = get(candidate)
-        if found and _looks_like_feed(found):
+        if not found:
+            continue
+        count = _feed_entry_count(found)
+        if count > 0:
             return candidate
+        if count == 0 and empty_fallback is None:
+            empty_fallback = candidate
+    if empty_fallback:
+        log.info("%s only has empty feeds; using %s", url, empty_fallback)
+        return empty_fallback
 
     raise FeedError(f"no RSS or Atom feed found at {url}")
 
@@ -417,7 +446,9 @@ def _candidate_paths(url: str) -> list[str]:
         candidates.append(urljoin(base, path.lstrip("/")))
         candidates.append(root + path)
     if parsed.netloc.endswith("github.com"):
-        candidates += [base + "commits.atom", base + "releases.atom", base + "tags.atom"]
+        # Releases and tags are announcements; commits.atom is one entry per
+        # commit ("Update writeups.csv"), which is noise in a reading list.
+        candidates += [base + "releases.atom", base + "tags.atom", base + "commits.atom"]
 
     seen, unique = {url}, []
     for candidate in candidates:

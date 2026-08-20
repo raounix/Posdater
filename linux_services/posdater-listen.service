@@ -1,0 +1,27 @@
+# Receives taps on the "Mark read" buttons under delivered posts.
+# Delivery is a short job on posdater.timer; this one stays connected, so it is
+# a separate long-running unit.
+#
+#   sudo cp linux_services/posdater-listen.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now posdater-listen
+
+[Unit]
+Description=Posdater - Telegram Mark-read listener
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dev
+WorkingDirectory=/home/dev/Posdater
+ExecStart=/usr/bin/python3 /home/dev/Posdater/main.py listen
+Restart=always
+RestartSec=15
+ReadWritePaths=/home/dev/Posdater/db
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

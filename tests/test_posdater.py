@@ -9,9 +9,10 @@ from __future__ import annotations
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
-from posdater import feeds, service, sources
+from posdater import feeds, listener, service, sources
 from posdater.service import legacy_fingerprint
 from posdater.feeds import Post, parse
 from posdater.notify import format_post
@@ -57,6 +58,29 @@ class TestParsing(unittest.TestCase):
     def test_item_without_link_is_skipped(self):
         broken = b'<rss><channel><item><title>T</title></item></channel></rss>'
         self.assertEqual(parse(broken), [])
+
+
+class TestFeedDiscovery(unittest.TestCase):
+    EMPTY = b'<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>x</title></feed>'
+    FULL = (b'<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">'
+            b'<entry><title>A</title><link rel="alternate" href="https://x.test/a"/>'
+            b'<id>1</id></entry></feed>')
+
+    def test_entry_count_distinguishes_empty_from_absent(self):
+        self.assertEqual(feeds._feed_entry_count(self.FULL), 1)
+        self.assertEqual(feeds._feed_entry_count(self.EMPTY), 0)
+        self.assertEqual(feeds._feed_entry_count(b"<html></html>"), -1)
+
+    def test_github_prefers_releases_but_not_an_empty_one(self):
+        paths = feeds._candidate_paths("https://github.com/owner/repo")
+        atoms = [p for p in paths if p.endswith(".atom")]
+        self.assertLess(atoms.index("https://github.com/owner/repo/releases.atom"),
+                        atoms.index("https://github.com/owner/repo/commits.atom"))
+
+    def test_candidates_try_both_page_relative_and_site_root(self):
+        paths = feeds._candidate_paths("https://site.test/blog/")
+        self.assertIn("https://site.test/blog/feed", paths)
+        self.assertIn("https://site.test/feed", paths)
 
 
 class TestSourceValidation(unittest.TestCase):
@@ -125,11 +149,44 @@ class TestStore(unittest.TestCase):
         self.store.mark_delivered(["g1"])  # only the first send succeeded
         self.assertEqual([p.guid for p in self.store.pending_delivery()], ["g2"])
 
-    def test_marking_read_is_independent_of_delivery(self):
+    def test_marking_read_also_cancels_delivery(self):
+        """"Read" has to mean "do not push this at me" -- see mark_read."""
         self.store.ingest([self.post("g1")])
         self.store.mark_read(["g1"])
         self.assertEqual(self.store.unread(), [])
+        self.assertEqual(self.store.pending_delivery(), [])
+
+    def test_marking_read_can_keep_the_delivery_queued(self):
+        self.store.ingest([self.post("g1")])
+        self.store.mark_read(["g1"], keep_queued=True)
+        self.assertEqual(self.store.unread(), [])
         self.assertEqual([p.guid for p in self.store.pending_delivery()], ["g1"])
+
+    def test_mark_all_read_drains_the_queue_too(self):
+        self.store.ingest([self.post("g1"), self.post("g2")])
+        self.assertEqual(self.store.mark_all_read(), 2)
+        self.assertEqual(self.store.stats()["pending"], 0)
+
+    def test_skip_stale_only_touches_old_undelivered_posts(self):
+        old_post = Post("old", "Old", "https://x.test/o", None,
+                        "2020-01-01T00:00:00+00:00", self.tag.id)
+        new_post = Post("new", "New", "https://x.test/n", None,
+                        datetime.now(timezone.utc).isoformat(), self.tag.id)
+        self.store.ingest([old_post, new_post])
+        self.assertEqual(self.store.skip_stale(30), 1)
+        self.assertEqual([p.guid for p in self.store.pending_delivery()], ["new"])
+        self.assertEqual(self.store.stats()["unread"], 2)   # still readable
+
+    def test_skip_stale_is_a_no_op_when_disabled(self):
+        self.store.ingest([self.post("g1")])
+        self.assertEqual(self.store.skip_stale(0), 0)
+        self.assertEqual(self.store.pending_count(), 1)
+
+    def test_mark_delivered_all_empties_the_queue(self):
+        self.store.ingest([self.post(f"g{i}") for i in range(4)])
+        self.assertEqual(self.store.mark_delivered_all(), 4)
+        self.assertEqual(self.store.pending_count(), 0)
+        self.assertEqual(self.store.stats()["unread"], 4)
 
     def test_unread_is_newest_first(self):
         self.store.ingest([
@@ -417,6 +474,64 @@ class TestSearch(unittest.TestCase):
         self.store.mark_read(["g1"])
         self.assertNotIn("g1", self.guids("", unread_only=True))
         self.assertIn("g1", self.guids("", unread_only=False))
+
+
+class TestTelegramCallbacks(unittest.TestCase):
+    """Tapping "Mark read" in Telegram must reach the database."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = Store(Path(self._tmp.name) / "t.sqlite3")
+        self.src = self.store.add_source("medium_tag", "python")
+        self.store.ingest([Post("g1", "A post", "https://x.test/1", None, None, self.src.id)])
+        self.answers = []
+        self.edits = []
+        outer = self
+
+        class StubNotifier:
+            def answer_callback(self, cid, text=""): outer.answers.append(text)
+            def strike_message(self, chat, mid): outer.edits.append((chat, mid))
+
+        self.notifier = StubNotifier()
+
+    def row_id(self):
+        return self.store.pending_delivery()[0].row_id
+
+    def query(self, data):
+        return {"id": "cb", "data": data,
+                "message": {"message_id": 5, "chat": {"id": -100}}}
+
+    def test_callback_data_fits_telegrams_64_byte_cap(self):
+        post = self.store.pending_delivery()[0]
+        self.assertIsNotNone(post.row_id)
+        self.assertLessEqual(len(f"r:{post.row_id}".encode()), 64)
+
+    def test_tap_marks_read_and_cancels_delivery(self):
+        title = listener.handle_callback(self.store, self.notifier, self.query(f"r:{self.row_id()}"))
+        self.assertEqual(title, "A post")
+        self.assertEqual(self.store.stats()["unread"], 0)
+        self.assertEqual(self.store.pending_count(), 0)
+        self.assertEqual(self.answers, ["Marked read"])
+        self.assertEqual(self.edits, [(-100, 5)])
+
+    def test_tap_on_a_deleted_post_is_handled(self):
+        self.assertIsNone(listener.handle_callback(self.store, self.notifier, self.query("r:99999")))
+        self.assertIn("no longer", self.answers[0])
+
+    def test_unrecognised_callback_data_is_ignored(self):
+        for data in ("", "noop", "r:notanumber", "drop table posts"):
+            with self.subTest(data=data):
+                self.assertIsNone(
+                    listener.handle_callback(self.store, self.notifier, self.query(data)))
+        self.assertEqual(self.store.stats()["unread"], 1)
+
+    def test_delivery_does_not_mark_read_by_itself(self):
+        class Sink:
+            def send_post(self, post, label=None): pass
+        service.deliver(self.store, Sink(), limit=5, interval=0)
+        self.assertEqual(self.store.pending_count(), 0)
+        self.assertEqual(self.store.stats()["unread"], 1)
 
 
 class TestFormatting(unittest.TestCase):

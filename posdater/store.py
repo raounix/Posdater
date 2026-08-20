@@ -22,7 +22,7 @@ from . import config
 from .feeds import Post
 from .sources import Source, normalize
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sources (
@@ -35,6 +35,10 @@ CREATE TABLE IF NOT EXISTS sources (
     -- When this source was last attempted. Drives round-robin fetching so a
     -- run touches only the stalest few sources instead of every feed at once.
     last_checked TEXT,
+    -- Consecutive failed fetches. A source that never recovers is a dead
+    -- account or a moved feed; without this it just silently stops producing.
+    failures  INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
     UNIQUE(kind, value)
 );
 
@@ -59,6 +63,11 @@ CREATE TABLE IF NOT EXISTS legacy_marks (
     source_id   INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
     fingerprint TEXT    NOT NULL,
     PRIMARY KEY (source_id, fingerprint)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
 ) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS idx_posts_pending ON posts(delivered, first_seen);
@@ -106,6 +115,10 @@ class Store:
             columns = {r[1] for r in conn.execute("PRAGMA table_info(sources)")}
             if "last_checked" not in columns:
                 conn.execute("ALTER TABLE sources ADD COLUMN last_checked TEXT")
+            if "failures" not in columns:
+                conn.execute("ALTER TABLE sources ADD COLUMN failures INTEGER NOT NULL DEFAULT 0")
+            if "last_error" not in columns:
+                conn.execute("ALTER TABLE sources ADD COLUMN last_error TEXT")
             conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             conn.commit()
         finally:
@@ -176,6 +189,25 @@ class Store:
                    label=r["label"], active=bool(r["active"]))
             for r in rows
         ]
+
+    def record_outcome(self, source_id: int, error: str | None) -> None:
+        """Reset the failure counter on success, bump it on failure."""
+        with self._connect() as conn:
+            if error is None:
+                conn.execute(
+                    "UPDATE sources SET failures=0, last_error=NULL WHERE id=?", (source_id,))
+            else:
+                conn.execute(
+                    "UPDATE sources SET failures=failures+1, last_error=? WHERE id=?",
+                    (error[:300], source_id))
+
+    def ailing_sources(self, threshold: int = 3) -> list[dict]:
+        """Sources that have failed ``threshold`` times in a row."""
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(
+                """SELECT id, kind, value, failures, last_error, last_checked
+                   FROM sources WHERE active=1 AND failures >= ?
+                   ORDER BY failures DESC, value ASC""", (threshold,))]
 
     def touch_sources(self, source_ids: Iterable[int]) -> int:
         """Mark sources as attempted, whatever the outcome.
@@ -252,12 +284,25 @@ class Store:
     def pending_delivery(self, limit: int = 50) -> list[Post]:
         with self._connect() as conn:
             rows = conn.execute(
-                """SELECT guid, title, url, author, published, source_id
+                """SELECT rowid AS row_id, guid, title, url, author, published, source_id
                    FROM posts WHERE delivered=0
                    ORDER BY COALESCE(published, first_seen) ASC LIMIT ?""",
                 (limit,),
             ).fetchall()
         return [Post(**dict(row)) for row in rows]
+
+    def mark_read_by_row(self, row_id: int) -> str | None:
+        """Mark one post read (and not for delivery) by its row id.
+
+        Returns the title so a Telegram callback can confirm what it acted on,
+        or None if the row is gone.
+        """
+        with self._connect() as conn:
+            row = conn.execute("SELECT title FROM posts WHERE rowid=?", (row_id,)).fetchone()
+            if row is None:
+                return None
+            conn.execute("UPDATE posts SET read=1, delivered=1 WHERE rowid=?", (row_id,))
+            return row["title"]
 
     def unread(self, limit: int = 200) -> list[dict]:
         with self._connect() as conn:
@@ -314,11 +359,45 @@ class Store:
                    WHERE s.active=1
                    GROUP BY s.id ORDER BY unread DESC, s.value ASC""")]
 
+    def pending_count(self) -> int:
+        with self._connect() as conn:
+            return conn.execute("SELECT COUNT(*) FROM posts WHERE delivered=0").fetchone()[0]
+
+    def skip_stale(self, days: int) -> int:
+        """Mark undelivered posts older than ``days`` as delivered without sending.
+
+        Done in one statement rather than post by post: the point is to drain a
+        backlog instantly, not to walk it.
+        """
+        if days <= 0:
+            return 0
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        with self._connect() as conn:
+            return conn.execute(
+                "UPDATE posts SET delivered=1 "
+                "WHERE delivered=0 AND COALESCE(published, first_seen) < ?",
+                (cutoff,),
+            ).rowcount
+
+    def mark_delivered_all(self) -> int:
+        """Empty the delivery queue without sending. Read state is untouched."""
+        with self._connect() as conn:
+            return conn.execute("UPDATE posts SET delivered=1 WHERE delivered=0").rowcount
+
     def mark_delivered(self, guids: Iterable[str]) -> int:
         return self._flag("delivered", guids)
 
-    def mark_read(self, guids: Iterable[str]) -> int:
-        return self._flag("read", guids)
+    def mark_read(self, guids: Iterable[str], keep_queued: bool = False) -> int:
+        """Mark posts read. By default that also cancels their delivery.
+
+        Two independent flags used to mean you could mark everything read and
+        still get all of it pushed to Telegram, which is not what "read" means
+        to anyone. Pass ``keep_queued=True`` for the old behaviour.
+        """
+        count = self._flag("read", guids)
+        if not keep_queued:
+            self._flag("delivered", guids)
+        return count
 
     def _flag(self, column: str, guids: Iterable[str]) -> int:
         assert column in ("delivered", "read")  # never user input
@@ -355,9 +434,13 @@ class Store:
         return Source(kind=row["kind"], value=row["value"], id=row["id"],
                       label=row["label"], active=bool(row["active"]))
 
-    def mark_all_read(self) -> int:
+    def mark_all_read(self, keep_queued: bool = False) -> int:
+        """Mark everything read, and by default stop it being delivered too."""
         with self._connect() as conn:
-            return conn.execute("UPDATE posts SET read=1 WHERE read=0").rowcount
+            count = conn.execute("UPDATE posts SET read=1 WHERE read=0").rowcount
+            if not keep_queued:
+                conn.execute("UPDATE posts SET delivered=1 WHERE delivered=0")
+            return count
 
     def prune(self, keep_days: int = 180) -> int:
         """Drop old, fully-handled posts so the database stays bounded."""
@@ -368,6 +451,18 @@ class Store:
                 (cutoff,),
             ).rowcount
         return deleted
+
+    def get_meta(self, key: str, default: str | None = None) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+            return row["value"] if row else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, str(value)))
 
     def stats(self) -> dict[str, int]:
         with self._connect() as conn:
