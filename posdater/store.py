@@ -22,7 +22,7 @@ from . import config
 from .feeds import Post
 from .sources import Source, normalize
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sources (
@@ -51,7 +51,10 @@ CREATE TABLE IF NOT EXISTS posts (
     source_id  INTEGER REFERENCES sources(id) ON DELETE SET NULL,
     first_seen TEXT    NOT NULL,
     delivered  INTEGER NOT NULL DEFAULT 0,
-    read       INTEGER NOT NULL DEFAULT 0
+    read       INTEGER NOT NULL DEFAULT 0,
+    -- A post you removed. The row is kept on purpose: it is the tombstone that
+    -- stops the next fetch from inserting the same guid as a brand-new post.
+    hidden     INTEGER NOT NULL DEFAULT 0
 );
 
 -- Pre-2.0 read markers (md5 of the post title), kept per source until the feed
@@ -119,6 +122,9 @@ class Store:
                 conn.execute("ALTER TABLE sources ADD COLUMN failures INTEGER NOT NULL DEFAULT 0")
             if "last_error" not in columns:
                 conn.execute("ALTER TABLE sources ADD COLUMN last_error TEXT")
+            post_columns = {r[1] for r in conn.execute("PRAGMA table_info(posts)")}
+            if "hidden" not in post_columns:
+                conn.execute("ALTER TABLE posts ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
             conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             conn.commit()
         finally:
@@ -285,11 +291,43 @@ class Store:
         with self._connect() as conn:
             rows = conn.execute(
                 """SELECT rowid AS row_id, guid, title, url, author, published, source_id
-                   FROM posts WHERE delivered=0
+                   FROM posts WHERE delivered=0 AND hidden=0
                    ORDER BY COALESCE(published, first_seen) ASC LIMIT ?""",
                 (limit,),
             ).fetchall()
         return [Post(**dict(row)) for row in rows]
+
+    def hide(self, refs: Iterable[str]) -> int:
+        """Remove posts from every list and from the delivery queue, for good.
+
+        ``refs`` may be guids or post URLs -- a URL is what you can actually
+        see in the CLI and the web UI. The row is kept as a tombstone: deleting
+        it would let the next fetch re-insert the same guid as a new post.
+        """
+        refs = [r for r in refs if r]
+        if not refs:
+            return 0
+        placeholders = ",".join("?" * len(refs))
+        with self._connect() as conn:
+            return conn.execute(
+                f"""UPDATE posts SET hidden=1, read=1, delivered=1
+                    WHERE hidden=0 AND (guid IN ({placeholders}) OR url IN ({placeholders}))""",
+                [*refs, *refs],
+            ).rowcount
+
+    def unhide(self, refs: Iterable[str]) -> int:
+        """Undo :meth:`hide`. The post comes back unread, but is *not* re-queued
+        for Telegram -- restoring a mis-click should not push a notification."""
+        refs = [r for r in refs if r]
+        if not refs:
+            return 0
+        placeholders = ",".join("?" * len(refs))
+        with self._connect() as conn:
+            return conn.execute(
+                f"""UPDATE posts SET hidden=0, read=0
+                    WHERE hidden=1 AND (guid IN ({placeholders}) OR url IN ({placeholders}))""",
+                [*refs, *refs],
+            ).rowcount
 
     def mark_read_by_row(self, row_id: int) -> str | None:
         """Mark one post read (and not for delivery) by its row id.
@@ -310,22 +348,24 @@ class Store:
                 """SELECT p.guid, p.title, p.url, p.author, p.published,
                           s.kind AS source_kind, s.value AS source_value
                    FROM posts p LEFT JOIN sources s ON s.id = p.source_id
-                   WHERE p.read=0
+                   WHERE p.read=0 AND p.hidden=0
                    ORDER BY COALESCE(p.published, p.first_seen) DESC LIMIT ?""",
                 (limit,),
             ).fetchall()
         return [dict(row) for row in rows]
 
     def search(self, query: str = "", unread_only: bool = True,
-               source_id: int | None = None, limit: int = 200) -> list[dict]:
+               source_id: int | None = None, limit: int = 200,
+               hidden: bool = False) -> list[dict]:
         """Posts matching a free-text query over title, author and source.
 
         Empty query means "everything", so the same call backs both the default
-        listing and the search box.
+        listing and the search box. ``hidden=True`` searches *only* the posts
+        you removed, which is how they can be found and restored.
         """
-        where = ["1=1"]
+        where = ["p.hidden=1" if hidden else "p.hidden=0"]
         params: list = []
-        if unread_only:
+        if unread_only and not hidden:
             where.append("p.read=0")
         if source_id is not None:
             where.append("p.source_id=?")
@@ -353,8 +393,8 @@ class Store:
         with self._connect() as conn:
             return [dict(r) for r in conn.execute(
                 """SELECT s.id, s.kind, s.value, s.last_checked,
-                          SUM(CASE WHEN p.read=0 THEN 1 ELSE 0 END) AS unread,
-                          COUNT(p.guid) AS total
+                          SUM(CASE WHEN p.read=0 AND p.hidden=0 THEN 1 ELSE 0 END) AS unread,
+                          SUM(CASE WHEN p.guid IS NOT NULL AND p.hidden=0 THEN 1 ELSE 0 END) AS total
                    FROM sources s LEFT JOIN posts p ON p.source_id = s.id
                    WHERE s.active=1
                    GROUP BY s.id ORDER BY unread DESC, s.value ASC""")]
@@ -419,7 +459,8 @@ class Store:
         """
         with self._connect() as conn:
             return conn.execute(
-                "UPDATE posts SET read=0, delivered=0 WHERE source_id=?", (source_id,)
+                "UPDATE posts SET read=0, delivered=0 WHERE source_id=? AND hidden=0",
+                (source_id,)
             ).rowcount
 
     def source_by_id(self, source_id: int) -> Source | None:
@@ -458,7 +499,8 @@ class Store:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=keep_days)).isoformat()
         with self._connect() as conn:
             deleted = conn.execute(
-                "DELETE FROM posts WHERE delivered=1 AND read=1 AND first_seen < ?",
+                "DELETE FROM posts WHERE delivered=1 AND read=1 AND hidden=0 "
+                "AND first_seen < ?",
                 (cutoff,),
             ).rowcount
         return deleted
@@ -479,9 +521,10 @@ class Store:
         with self._connect() as conn:
             row = conn.execute(
                 """SELECT (SELECT COUNT(*) FROM sources WHERE active=1) AS sources,
-                          COUNT(*) AS posts,
-                          SUM(read=0) AS unread,
-                          SUM(delivered=0) AS pending
+                          SUM(hidden=0) AS posts,
+                          SUM(read=0 AND hidden=0) AS unread,
+                          SUM(delivered=0 AND hidden=0) AS pending,
+                          SUM(hidden=1) AS hidden
                    FROM posts"""
             ).fetchone()
-        return {k: row[k] or 0 for k in ("sources", "posts", "unread", "pending")}
+        return {k: row[k] or 0 for k in ("sources", "posts", "unread", "pending", "hidden")}

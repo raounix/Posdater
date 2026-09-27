@@ -632,6 +632,71 @@ class TestNoDoubleDelivery(unittest.TestCase):
         self.assertEqual(self.store.pending_count(), 5)   # will be retried
 
 
+class TestHiddenPosts(unittest.TestCase):
+    """A removed post must stay removed, whatever else happens afterwards."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = Store(Path(self._tmp.name) / "t.sqlite3")
+        self.src = self.store.add_source("medium_tag", "python")
+        self.posts = [
+            Post(f"g{i}", f"Post {i}", f"https://x.test/{i}", "Ann", None, self.src.id)
+            for i in range(3)
+        ]
+        self.store.ingest(self.posts)
+        self.store.hide(["g0"])
+
+    def guids(self, rows):
+        return sorted(r["guid"] if isinstance(r, dict) else r.guid for r in rows)
+
+    def test_it_does_not_come_back_when_the_feed_is_fetched_again(self):
+        fresh = service._ingest(self.store, self.posts)
+        self.assertEqual(fresh, [])
+        self.assertNotIn("g0", self.guids(self.store.unread()))
+        self.assertNotIn("g0", self.guids(self.store.pending_delivery()))
+
+    def test_it_is_gone_from_every_listing(self):
+        self.assertNotIn("g0", self.guids(self.store.unread()))
+        self.assertNotIn("g0", self.guids(self.store.search("", unread_only=True)))
+        self.assertNotIn("g0", self.guids(self.store.search("", unread_only=False)))
+        self.assertNotIn("g0", self.guids(self.store.search("Post 0", unread_only=False)))
+
+    def test_it_is_never_sent_to_telegram(self):
+        self.assertNotIn("g0", self.guids(self.store.pending_delivery()))
+
+    def test_counts_leave_it_out(self):
+        stats = self.store.stats()
+        self.assertEqual((stats["posts"], stats["unread"], stats["hidden"]), (2, 2, 1))
+        row = next(c for c in self.store.source_counts() if c["id"] == self.src.id)
+        self.assertEqual((row["unread"], row["total"]), (2, 2))
+
+    def test_re_read_on_its_source_does_not_resurrect_it(self):
+        self.store.unseed_source(self.src.id)
+        self.assertNotIn("g0", self.guids(self.store.unread()))
+        self.assertNotIn("g0", self.guids(self.store.pending_delivery()))
+
+    def test_prune_keeps_the_tombstone(self):
+        self.store.prune(keep_days=0)
+        self.assertEqual(service._ingest(self.store, self.posts[:1]), [])
+
+    def test_it_can_be_hidden_by_url_as_well_as_guid(self):
+        self.assertEqual(self.store.hide(["https://x.test/1"]), 1)
+        self.assertEqual(self.store.stats()["hidden"], 2)
+
+    def test_hidden_view_finds_it_and_unhide_restores_it(self):
+        self.assertEqual(self.guids(self.store.search("", hidden=True)), ["g0"])
+        self.assertEqual(self.store.unhide(["g0"]), 1)
+        self.assertIn("g0", self.guids(self.store.unread()))
+        # restored to the list, but not pushed back into the Telegram queue
+        self.assertNotIn("g0", self.guids(self.store.pending_delivery()))
+
+    def test_hiding_twice_or_hiding_nothing_is_harmless(self):
+        self.assertEqual(self.store.hide(["g0"]), 0)
+        self.assertEqual(self.store.hide([]), 0)
+        self.assertEqual(self.store.hide(["no-such-guid"]), 0)
+
+
 class TestFormatting(unittest.TestCase):
     def test_html_is_escaped(self):
         post = Post("g", "<b>Hi</b> & bye", "https://x.test/a?b=1&c=2", "A & B", None)

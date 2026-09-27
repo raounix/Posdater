@@ -217,6 +217,37 @@ def cmd_backfill(store: Store, args) -> int:
     return 0
 
 
+def cmd_hide(store: Store, args) -> int:
+    """Remove posts for good, restore them, or list what was removed."""
+    if args.list:
+        posts = store.search("", hidden=True, limit=args.limit)
+        if not posts:
+            print("Nothing has been removed.")
+            return 0
+        for post in posts:
+            print(f"\n  {post['title']}")
+            print(f"    {post['url']}")
+        print(f"\n{len(posts)} removed. Restore one with:  main.py hide --undo URL")
+        return 0
+
+    if not args.refs:
+        print("Give one or more post URLs (as printed by `main.py unread`).", file=sys.stderr)
+        return 2
+
+    if args.undo:
+        count = store.unhide(args.refs)
+        print(f"Restored {count} post(s) to your unread list.")
+    else:
+        count = store.hide(args.refs)
+        print(f"Removed {count} post(s). They will not come back when feeds are refreshed.")
+    missed = len(set(args.refs)) - count
+    if missed > 0:
+        print(f"  {missed} did not match a post"
+              f"{' that was removed' if args.undo else ' still in your list'}.",
+              file=sys.stderr)
+    return 0 if count else 1
+
+
 def cmd_skip_backlog(store: Store, args) -> int:
     """Clear the delivery queue without sending anything."""
     before = store.pending_count()
@@ -441,6 +472,19 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--max-age-days", type=int, metavar="N", default=None,
                      help="never send posts older than N days; skip them instead")
     run.set_defaults(func=cmd_run)
+
+    hide = sub.add_parser(
+        "hide",
+        help="remove posts for good (they stay removed after a refresh)",
+        description="Takes post URLs, as printed by `unread`, or guids. The post "
+                    "leaves every list and the Telegram queue, and is kept as a "
+                    "tombstone so the next fetch cannot add it back.",
+    )
+    hide.add_argument("refs", nargs="*", metavar="URL")
+    hide.add_argument("--undo", action="store_true", help="restore instead of remove")
+    hide.add_argument("--list", action="store_true", help="show what has been removed")
+    hide.add_argument("--limit", type=int, default=100)
+    hide.set_defaults(func=cmd_hide)
 
     skip = sub.add_parser(
         "skip-backlog",

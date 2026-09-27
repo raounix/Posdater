@@ -80,8 +80,10 @@ def posts(
     unread_only: bool = True,
     source_id: int | None = None,
     limit: int = Query(200, ge=1, le=1000),
+    hidden: bool = False,
 ):
-    return {"posts": store.search(q, unread_only=unread_only, source_id=source_id, limit=limit)}
+    return {"posts": store.search(q, unread_only=unread_only, source_id=source_id,
+                                  limit=limit, hidden=hidden)}
 
 
 @app.get("/api/sources")
@@ -158,6 +160,18 @@ def backfill_source(source_id: int):
 @app.post("/api/read")
 def mark_read(payload: GuidsIn):
     return {"marked": store.mark_read(payload.guids)}
+
+
+@app.post("/api/hide")
+def hide_posts(payload: GuidsIn):
+    """Remove posts for good. They are kept as tombstones so a refresh cannot
+    re-add them; see Store.hide."""
+    return {"hidden": store.hide(payload.guids)}
+
+
+@app.post("/api/unhide")
+def unhide_posts(payload: GuidsIn):
+    return {"restored": store.unhide(payload.guids)}
 
 
 @app.post("/api/read-all")

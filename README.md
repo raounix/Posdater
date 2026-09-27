@@ -30,7 +30,26 @@ python3 main.py unread                           # what you haven't read
 python3 main.py read --all
 python3 main.py run --dry-run                    # what would go to Telegram
 python3 main.py doctor                           # what is broken, what is queued
+python3 main.py hide URL                         # remove a post for good
 ```
+
+### Removing a post
+
+`hide` (or ✕ on a post in the web UI) takes a post out of every list and the
+Telegram queue **and keeps it out**. The row isn't deleted: a real delete would
+let the next fetch see the guid as unknown and add the post straight back. It is
+kept as a tombstone, which also means *Re-read* on its source and `prune` leave
+it alone.
+
+```bash
+python3 main.py hide https://medium.com/@someone/some-post-abc123
+python3 main.py hide --list            # what you have removed
+python3 main.py hide --undo URL        # bring one back
+```
+
+In the web UI the ✕ shows an *Undo*, and the **Removed** tab lists everything
+you removed with a *Restore* button. A restored post comes back unread but is
+not re-sent to Telegram.
 
 Marking a post read also cancels its delivery — "read" means "don't push this
 at me". Pass `--keep-queued` if you want it read *and* still sent.

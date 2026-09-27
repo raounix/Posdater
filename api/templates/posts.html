@@ -119,6 +119,12 @@
             transition:opacity .22s, transform .22s, border-color .15s; }
     .post:hover { border-color:var(--accent); }
     .post.done { opacity:.32; }
+    .post-acts { display:flex; gap:2px; align-items:center; flex-shrink:0; }
+    .post-acts .js-hide:hover { color:var(--danger); }
+    .post-acts .js-unhide { color:var(--accent); }
+    .post.leaving { opacity:0; transform:translateX(18px); }
+    .seg .count { margin-left:5px; font-size:.75rem; opacity:.75;
+                  font-variant-numeric:tabular-nums; }
     .post.fresh { animation:pop .4s ease; }
     @keyframes pop { from{ opacity:0; transform:translateY(-7px);} to{opacity:1;transform:none;} }
     .post .body { flex:1; min-width:0; }
@@ -176,6 +182,10 @@
              font-size:.87rem; transition:transform .25s ease; z-index:50; max-width:88vw; }
     #toast.show { transform:translate(-50%,0); }
     #toast.err { background:var(--danger); color:#fff; }
+    #toast button { margin-left:12px; padding:2px 10px; border-radius:999px;
+                    border:1px solid currentColor; background:none; color:inherit;
+                    font-size:.82rem; font-weight:600; }
+    #toast button:hover { color:inherit; border-color:currentColor; opacity:.85; }
   </style>
 </head>
 <body>
@@ -242,6 +252,9 @@
       <div class="seg">
         <button class="active" data-scope="unread">Unread</button>
         <button data-scope="all">All</button>
+        <button data-scope="hidden" title="Posts you removed. They will not come back on refresh.">
+          Removed<span class="count" id="hiddenCount">{{ stats.hidden or 0 }}</span>
+        </button>
       </div>
       <span class="spacer"></span>
       <button id="readAll">Mark all read</button>
@@ -272,12 +285,19 @@ const $ = (id) => document.getElementById(id);
 const state = { q: "", scope: "unread", source: "", posts: [], polling: null };
 
 /* ---------- helpers ---------- */
-function toast(text, isError) {
+function toast(text, isError, action) {
   const el = $("toast");
-  el.textContent = text;
+  el.replaceChildren(document.createTextNode(text));
+  if (action) {
+    const b = document.createElement("button");
+    b.textContent = action.label;
+    b.addEventListener("click", () => { el.className = ""; action.run(); }, { once: true });
+    el.append(b);
+  }
   el.className = "show" + (isError ? " err" : "");
   clearTimeout(el._t);
-  el._t = setTimeout(() => (el.className = ""), 3200);
+  // Leave an Undo on screen long enough to actually reach it.
+  el._t = setTimeout(() => (el.className = ""), action ? 6500 : 3200);
 }
 
 async function api(url, options = {}) {
@@ -340,13 +360,30 @@ function postNode(post, fresh) {
   }
   body.append(meta);
 
-  const btn = document.createElement("button");
-  btn.className = "ghost js-read";
-  btn.textContent = post.read ? "read" : "✓ read";
-  btn.disabled = !!post.read;
-  btn.title = "Mark read";
+  const acts = document.createElement("div");
+  acts.className = "post-acts";
+  if (state.scope === "hidden") {
+    const restore = document.createElement("button");
+    restore.className = "ghost js-unhide";
+    restore.textContent = "↩ Restore";
+    restore.title = "Put this post back in your list";
+    acts.append(restore);
+  } else {
+    const btn = document.createElement("button");
+    btn.className = "ghost js-read";
+    btn.textContent = post.read ? "read" : "✓ read";
+    btn.disabled = !!post.read;
+    btn.title = "Mark read";
 
-  el.append(body, btn);
+    const hide = document.createElement("button");
+    hide.className = "ghost js-hide";
+    hide.textContent = "✕";
+    hide.title = "Remove this post. It will not come back when feeds are refreshed.";
+    hide.setAttribute("aria-label", "Remove post");
+    acts.append(btn, hide);
+  }
+
+  el.append(body, acts);
   return el;
 }
 
@@ -387,6 +424,7 @@ async function load({ skeleton = false, freshGuids = new Set() } = {}) {
   const params = new URLSearchParams({
     q: state.q,
     unread_only: state.scope === "unread" ? "true" : "false",
+    hidden: state.scope === "hidden" ? "true" : "false",
     limit: "300",
   });
   if (state.source) params.set("source_id", state.source);
@@ -404,6 +442,7 @@ async function refreshSidebar() {
   try {
     const [{ sources }, stats] = await Promise.all([api("/api/sources"), api("/api/stats")]);
     $("unreadBadge").textContent = `${stats.unread} unread`;
+    if ($("hiddenCount")) $("hiddenCount").textContent = stats.hidden || 0;
     $("allCount").textContent = stats.unread;
     const byId = new Map(sources.map(s => [String(s.id), s.unread]));
     document.querySelectorAll("#filters button[data-source]").forEach(b => {
@@ -571,6 +610,49 @@ $("readAll").addEventListener("click", async () => {
     toast(`${marked} post(s) marked read`);
     await Promise.all([load(), refreshSidebar()]);
   } catch (err) { toast(err.message, true); }
+});
+
+function slideOut(card) {
+  card.classList.add("leaving");
+  setTimeout(() => {
+    card.remove();
+    if (!$("list").querySelector(".post")) renderList([]);
+  }, 220);
+}
+
+$("list").addEventListener("click", async (e) => {
+  const hide = e.target.closest(".js-hide");
+  const restore = e.target.closest(".js-unhide");
+  if (!hide && !restore) return;
+  const card = e.target.closest(".post");
+  const guid = card.dataset.guid;
+  (hide || restore).disabled = true;
+  try {
+    if (hide) {
+      await api("/api/hide", { method: "POST", body: JSON.stringify({ guids: [guid] }) });
+      state.posts = state.posts.filter(p => p.guid !== guid);
+      slideOut(card);
+      toast("Post removed", false, {
+        label: "Undo",
+        run: async () => {
+          try {
+            await api("/api/unhide", { method: "POST", body: JSON.stringify({ guids: [guid] }) });
+            await Promise.all([load(), refreshSidebar()]);
+            toast("Restored");
+          } catch (err) { toast(err.message, true); }
+        },
+      });
+    } else {
+      await api("/api/unhide", { method: "POST", body: JSON.stringify({ guids: [guid] }) });
+      state.posts = state.posts.filter(p => p.guid !== guid);
+      slideOut(card);
+      toast("Restored to your unread list");
+    }
+    refreshSidebar();
+  } catch (err) {
+    (hide || restore).disabled = false;
+    toast(err.message, true);
+  }
 });
 
 $("list").addEventListener("click", async (e) => {
