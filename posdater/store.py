@@ -22,7 +22,7 @@ from . import config
 from .feeds import Post
 from .sources import Source, normalize
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sources (
@@ -39,6 +39,10 @@ CREATE TABLE IF NOT EXISTS sources (
     -- account or a moved feed; without this it just silently stops producing.
     failures  INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
+    -- 0 = the next successful fetch records this source's current posts as
+    -- already seen. Set for sources added without a fetch (an OPML import),
+    -- so they do not dump their whole backlog on the first pass.
+    seeded   INTEGER NOT NULL DEFAULT 1,
     UNIQUE(kind, value)
 );
 
@@ -54,7 +58,26 @@ CREATE TABLE IF NOT EXISTS posts (
     read       INTEGER NOT NULL DEFAULT 0,
     -- A post you removed. The row is kept on purpose: it is the tombstone that
     -- stops the next fetch from inserting the same guid as a brand-new post.
-    hidden     INTEGER NOT NULL DEFAULT 0
+    hidden     INTEGER NOT NULL DEFAULT 0,
+    -- What the feed said about the post. Optional: many feeds are titles only.
+    summary    TEXT,
+    content    TEXT,
+    image      TEXT,
+    -- Saved for later. Starred posts are never pruned.
+    starred    INTEGER NOT NULL DEFAULT 0,
+    starred_at TEXT,
+    -- When you read it (not when it was auto-marked seen). Feeds the activity chart.
+    read_at    TEXT
+);
+
+-- Mute and require rules, applied as posts arrive. source_id NULL = global.
+CREATE TABLE IF NOT EXISTS rules (
+    id         INTEGER PRIMARY KEY,
+    action     TEXT    NOT NULL CHECK (action IN ('mute', 'require')),
+    pattern    TEXT    NOT NULL,
+    source_id  INTEGER REFERENCES sources(id) ON DELETE CASCADE,
+    created_at TEXT    NOT NULL,
+    UNIQUE(action, pattern, source_id)
 );
 
 -- Pre-2.0 read markers (md5 of the post title), kept per source until the feed
@@ -76,6 +99,18 @@ CREATE TABLE IF NOT EXISTS meta (
 CREATE INDEX IF NOT EXISTS idx_posts_pending ON posts(delivered, first_seen);
 CREATE INDEX IF NOT EXISTS idx_posts_unread  ON posts(read, published DESC);
 """
+
+# Created after the column migrations, since an old database gains these
+# columns only once _migrate has run its ALTERs.
+_LATE_INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_posts_starred ON posts(starred, starred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_posts_read_at ON posts(read_at);
+"""
+
+POST_COLUMNS = (
+    "summary TEXT", "content TEXT", "image TEXT",
+    "starred INTEGER NOT NULL DEFAULT 0", "starred_at TEXT", "read_at TEXT",
+)
 
 
 def _now() -> str:
@@ -122,9 +157,15 @@ class Store:
                 conn.execute("ALTER TABLE sources ADD COLUMN failures INTEGER NOT NULL DEFAULT 0")
             if "last_error" not in columns:
                 conn.execute("ALTER TABLE sources ADD COLUMN last_error TEXT")
+            if "seeded" not in columns:
+                conn.execute("ALTER TABLE sources ADD COLUMN seeded INTEGER NOT NULL DEFAULT 1")
             post_columns = {r[1] for r in conn.execute("PRAGMA table_info(posts)")}
             if "hidden" not in post_columns:
                 conn.execute("ALTER TABLE posts ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
+            for definition in POST_COLUMNS:
+                if definition.split()[0] not in post_columns:
+                    conn.execute(f"ALTER TABLE posts ADD COLUMN {definition}")
+            conn.executescript(_LATE_INDEXES)
             conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             conn.commit()
         finally:
@@ -132,8 +173,12 @@ class Store:
 
     # ------------------------------------------------------------------ sources
 
-    def add_source(self, kind: str, value: str, label: str | None = None) -> Source:
-        """Register a source. Raises :class:`ValueError` if it already exists."""
+    def add_source(self, kind: str, value: str, label: str | None = None,
+                   seeded: bool = True) -> Source:
+        """Register a source. Raises :class:`ValueError` if it already exists.
+
+        ``seeded=False`` defers seeding to the first successful fetch.
+        """
         kind, value = normalize(kind, value)
         with self._connect() as conn:
             existing = conn.execute(
@@ -142,8 +187,9 @@ class Store:
             if existing:
                 raise ValueError(f"{kind} {value!r} is already being followed.")
             cursor = conn.execute(
-                "INSERT INTO sources (kind, value, label, added_at, active) VALUES (?,?,?,?,1)",
-                (kind, value, label, _now()),
+                "INSERT INTO sources (kind, value, label, added_at, active, seeded) "
+                "VALUES (?,?,?,?,1,?)",
+                (kind, value, label, _now(), 1 if seeded else 0),
             )
             return Source(kind=kind, value=value, id=cursor.lastrowid, label=label)
 
@@ -233,6 +279,14 @@ class Store:
                 [now, *ids],
             ).rowcount
 
+    def unseeded_source_ids(self) -> set[int]:
+        with self._connect() as conn:
+            return {r[0] for r in conn.execute("SELECT id FROM sources WHERE seeded=0")}
+
+    def mark_seeded(self, source_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE sources SET seeded=1 WHERE id=?", (source_id,))
+
     # -------------------------------------------------------------------- posts
 
     def ingest(self, posts: Iterable[Post], mark_seen: bool = False) -> list[Post]:
@@ -252,15 +306,27 @@ class Store:
             for post in posts:
                 cursor = conn.execute(
                     """INSERT OR IGNORE INTO posts
-                       (guid, title, url, author, published, source_id, first_seen, delivered, read)
-                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                       (guid, title, url, author, published, source_id, first_seen,
+                        delivered, read, summary, content, image)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         post.guid, post.title, post.url, post.author,
                         post.published, post.source_id, now, flag, flag,
+                        post.summary, post.content, post.image,
                     ),
                 )
                 if cursor.rowcount:
                     fresh.append(post)
+                elif post.summary or post.content or post.image:
+                    # Known post: fill in a body stored before bodies were kept.
+                    # Never touches read/delivered/hidden.
+                    conn.execute(
+                        """UPDATE posts SET summary=COALESCE(summary, ?),
+                                            content=COALESCE(content, ?),
+                                            image=COALESCE(image, ?)
+                           WHERE guid=? AND (summary IS NULL OR content IS NULL OR image IS NULL)""",
+                        (post.summary, post.content, post.image, post.guid),
+                    )
         return fresh
 
     def set_legacy_marks(self, source_id: int, fingerprints: Iterable[str]) -> int:
@@ -290,7 +356,7 @@ class Store:
     def pending_delivery(self, limit: int = 50) -> list[Post]:
         with self._connect() as conn:
             rows = conn.execute(
-                """SELECT rowid AS row_id, guid, title, url, author, published, source_id
+                """SELECT rowid AS row_id, guid, title, url, author, published, source_id, summary
                    FROM posts WHERE delivered=0 AND hidden=0
                    ORDER BY COALESCE(published, first_seen) ASC LIMIT ?""",
                 (limit,),
@@ -339,8 +405,74 @@ class Store:
             row = conn.execute("SELECT title FROM posts WHERE rowid=?", (row_id,)).fetchone()
             if row is None:
                 return None
-            conn.execute("UPDATE posts SET read=1, delivered=1 WHERE rowid=?", (row_id,))
+            conn.execute(
+                "UPDATE posts SET read=1, delivered=1, read_at=COALESCE(read_at, ?) WHERE rowid=?",
+                (_now(), row_id))
             return row["title"]
+
+    def star_by_row(self, row_id: int) -> str | None:
+        """Star one post by row id (the Telegram Save button). Returns its title."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT title FROM posts WHERE rowid=?", (row_id,)).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "UPDATE posts SET starred=1, starred_at=COALESCE(starred_at, ?), hidden=0 "
+                "WHERE rowid=?", (_now(), row_id))
+            return row["title"]
+
+    def set_starred(self, guids: Iterable[str], starred: bool = True) -> int:
+        """Star (save for later) or unstar posts, by guid or URL.
+
+        Starring a removed post restores it: saving something is the opposite
+        of wanting it gone.
+        """
+        guids = [g for g in guids if g]
+        if not guids:
+            return 0
+        placeholders = ",".join("?" * len(guids))
+        with self._connect() as conn:
+            match = f"(guid IN ({placeholders}) OR url IN ({placeholders}))"
+            if starred:
+                return conn.execute(
+                    f"UPDATE posts SET starred=1, starred_at=?, hidden=0 "
+                    f"WHERE starred=0 AND {match}", [_now(), *guids, *guids]).rowcount
+            return conn.execute(
+                f"UPDATE posts SET starred=0, starred_at=NULL "
+                f"WHERE starred=1 AND {match}", [*guids, *guids]).rowcount
+
+    def mark_unread(self, guids: Iterable[str]) -> int:
+        """Put posts back to unread. Does not re-queue them for Telegram."""
+        guids = [g for g in guids if g]
+        if not guids:
+            return 0
+        placeholders = ",".join("?" * len(guids))
+        with self._connect() as conn:
+            return conn.execute(
+                f"UPDATE posts SET read=0, read_at=NULL "
+                f"WHERE read=1 AND hidden=0 AND guid IN ({placeholders})", guids).rowcount
+
+    def get_post(self, row_id: int) -> dict | None:
+        """One post with its full body, for the reader."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """SELECT p.rowid AS id, p.guid, p.title, p.url, p.author, p.published,
+                          p.read, p.starred, p.hidden, p.summary, p.content, p.image,
+                          s.id AS source_id, s.kind AS source_kind, s.value AS source_value
+                   FROM posts p LEFT JOIN sources s ON s.id = p.source_id
+                   WHERE p.rowid=?""", (row_id,)).fetchone()
+        return dict(row) if row else None
+
+    def random_unread(self, source_id: int | None = None) -> int | None:
+        """Row id of a random unread post -- the "surprise me" button."""
+        sql = "SELECT rowid FROM posts WHERE read=0 AND hidden=0"
+        params: list = []
+        if source_id is not None:
+            sql += " AND source_id=?"
+            params.append(source_id)
+        with self._connect() as conn:
+            row = conn.execute(sql + " ORDER BY RANDOM() LIMIT 1", params).fetchone()
+        return row[0] if row else None
 
     def unread(self, limit: int = 200) -> list[dict]:
         with self._connect() as conn:
@@ -356,7 +488,7 @@ class Store:
 
     def search(self, query: str = "", unread_only: bool = True,
                source_id: int | None = None, limit: int = 200,
-               hidden: bool = False) -> list[dict]:
+               hidden: bool = False, starred: bool = False) -> list[dict]:
         """Posts matching a free-text query over title, author and source.
 
         Empty query means "everything", so the same call backs both the default
@@ -365,7 +497,9 @@ class Store:
         """
         where = ["p.hidden=1" if hidden else "p.hidden=0"]
         params: list = []
-        if unread_only and not hidden:
+        if starred and not hidden:
+            where.append("p.starred=1")
+        elif unread_only and not hidden:
             where.append("p.read=0")
         if source_id is not None:
             where.append("p.source_id=?")
@@ -375,16 +509,20 @@ class Store:
             for term in query.split()[:8]:
                 where.append(
                     "(p.title LIKE ? ESCAPE '\\' OR p.author LIKE ? ESCAPE '\\' "
-                    "OR s.value LIKE ? ESCAPE '\\')"
+                    "OR s.value LIKE ? ESCAPE '\\' OR p.summary LIKE ? ESCAPE '\\')"
                 )
                 like = f"%{_escape_like(term)}%"
-                params += [like, like, like]
+                params += [like, like, like, like]
         params.append(limit)
-        sql = f"""SELECT p.guid, p.title, p.url, p.author, p.published, p.read, p.delivered,
+        order = ("p.starred_at DESC" if starred and not hidden
+                 else "COALESCE(p.published, p.first_seen) DESC")
+        sql = f"""SELECT p.rowid AS id, p.guid, p.title, p.url, p.author, p.published,
+                         p.read, p.delivered, p.starred, p.summary, p.image,
+                         p.content IS NOT NULL AS has_content,
                          s.id AS source_id, s.kind AS source_kind, s.value AS source_value
                   FROM posts p LEFT JOIN sources s ON s.id = p.source_id
                   WHERE {' AND '.join(where)}
-                  ORDER BY COALESCE(p.published, p.first_seen) DESC LIMIT ?"""
+                  ORDER BY {order} LIMIT ?"""
         with self._connect() as conn:
             return [dict(r) for r in conn.execute(sql, params)]
 
@@ -392,7 +530,7 @@ class Store:
         """Per-source unread totals, for the sidebar filters."""
         with self._connect() as conn:
             return [dict(r) for r in conn.execute(
-                """SELECT s.id, s.kind, s.value, s.last_checked,
+                """SELECT s.id, s.kind, s.value, s.last_checked, s.failures, s.last_error,
                           SUM(CASE WHEN p.read=0 AND p.hidden=0 THEN 1 ELSE 0 END) AS unread,
                           SUM(CASE WHEN p.guid IS NOT NULL AND p.hidden=0 THEN 1 ELSE 0 END) AS total
                    FROM sources s LEFT JOIN posts p ON p.source_id = s.id
@@ -446,6 +584,10 @@ class Store:
             return 0
         with self._connect() as conn:
             placeholders = ",".join("?" * len(guids))
+            if column == "read":
+                return conn.execute(
+                    f"UPDATE posts SET read=1, read_at=COALESCE(read_at, ?) "
+                    f"WHERE guid IN ({placeholders})", [_now(), *guids]).rowcount
             cursor = conn.execute(
                 f"UPDATE posts SET {column}=1 WHERE guid IN ({placeholders})", guids
             )
@@ -489,7 +631,8 @@ class Store:
     def mark_all_read(self, keep_queued: bool = False) -> int:
         """Mark everything read, and by default stop it being delivered too."""
         with self._connect() as conn:
-            count = conn.execute("UPDATE posts SET read=1 WHERE read=0").rowcount
+            count = conn.execute(
+                "UPDATE posts SET read=1, read_at=? WHERE read=0", (_now(),)).rowcount
             if not keep_queued:
                 conn.execute("UPDATE posts SET delivered=1 WHERE delivered=0")
             return count
@@ -500,7 +643,7 @@ class Store:
         with self._connect() as conn:
             deleted = conn.execute(
                 "DELETE FROM posts WHERE delivered=1 AND read=1 AND hidden=0 "
-                "AND first_seen < ?",
+                "AND starred=0 AND first_seen < ?",
                 (cutoff,),
             ).rowcount
         return deleted
@@ -524,7 +667,76 @@ class Store:
                           SUM(hidden=0) AS posts,
                           SUM(read=0 AND hidden=0) AS unread,
                           SUM(delivered=0 AND hidden=0) AS pending,
-                          SUM(hidden=1) AS hidden
+                          SUM(hidden=1) AS hidden,
+                          SUM(starred=1 AND hidden=0) AS starred
                    FROM posts"""
             ).fetchone()
-        return {k: row[k] or 0 for k in ("sources", "posts", "unread", "pending", "hidden")}
+        return {k: row[k] or 0
+                for k in ("sources", "posts", "unread", "pending", "hidden", "starred")}
+
+    def activity(self, days: int = 14) -> list[dict]:
+        """Posts you read per day (UTC), oldest first, zero-filled."""
+        today = datetime.now(timezone.utc).date()
+        start = today - timedelta(days=days - 1)
+        with self._connect() as conn:
+            counts = {r[0]: r[1] for r in conn.execute(
+                "SELECT substr(read_at, 1, 10) AS day, COUNT(*) FROM posts "
+                "WHERE read_at >= ? GROUP BY day", (start.isoformat(),))}
+        return [{"day": (start + timedelta(days=i)).isoformat(),
+                 "read": counts.get((start + timedelta(days=i)).isoformat(), 0)}
+                for i in range(days)]
+
+    # -------------------------------------------------------------------- rules
+
+    def add_rule(self, action: str, pattern: str, source_id: int | None = None) -> int:
+        pattern = " ".join((pattern or "").split())
+        if action not in ("mute", "require"):
+            raise ValueError("A rule is either 'mute' or 'require'.")
+        if not pattern or len(pattern) > 200:
+            raise ValueError("A rule needs a word or phrase of up to 200 characters.")
+        if action == "require" and source_id is None:
+            raise ValueError("A 'require' rule belongs to one source; name it.")
+        with self._connect() as conn:
+            if source_id is not None and not conn.execute(
+                    "SELECT 1 FROM sources WHERE id=?", (source_id,)).fetchone():
+                raise ValueError(f"No source with id {source_id}.")
+            existing = conn.execute(
+                "SELECT id FROM rules WHERE action=? AND pattern=? AND source_id IS ?",
+                (action, pattern, source_id)).fetchone()
+            if existing:
+                return existing[0]
+            return conn.execute(
+                "INSERT INTO rules (action, pattern, source_id, created_at) VALUES (?,?,?,?)",
+                (action, pattern, source_id, _now())).lastrowid
+
+    def remove_rule(self, rule_id: int) -> bool:
+        with self._connect() as conn:
+            return conn.execute("DELETE FROM rules WHERE id=?", (rule_id,)).rowcount > 0
+
+    def rules(self) -> list[dict]:
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(
+                """SELECT r.id, r.action, r.pattern, r.source_id,
+                          s.kind AS source_kind, s.value AS source_value
+                   FROM rules r LEFT JOIN sources s ON s.id = r.source_id
+                   ORDER BY r.action, s.value, r.pattern""")]
+
+    def unread_for_filtering(self) -> list[Post]:
+        """Unread, unstarred posts -- what a newly added rule may sweep up."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT guid, title, url, author, source_id, summary FROM posts
+                   WHERE read=0 AND hidden=0 AND starred=0""").fetchall()
+        return [Post(guid=r["guid"], title=r["title"], url=r["url"], author=r["author"],
+                     source_id=r["source_id"], summary=r["summary"]) for r in rows]
+
+    def mark_filtered(self, guids: Iterable[str]) -> int:
+        """Read and undelivered-forever, without counting as *you* having read them."""
+        guids = list(guids)
+        if not guids:
+            return 0
+        placeholders = ",".join("?" * len(guids))
+        with self._connect() as conn:
+            return conn.execute(
+                f"UPDATE posts SET read=1, delivered=1 WHERE guid IN ({placeholders})",
+                guids).rowcount

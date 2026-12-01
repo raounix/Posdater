@@ -49,6 +49,10 @@ BACKLOG_WARN_AT = int(os.environ.get("POSDATER_BACKLOG_WARN_AT", "100"))
 # a trickle of requests instead of one burst (which is what earns a 429).
 BATCH_SIZE = int(os.environ.get("POSDATER_BATCH_SIZE", "0"))
 
+# "each" sends one Telegram message per post; "digest" rolls everything queued
+# into a few list messages instead -- one notification per run, not fifty.
+DELIVERY_MODE = os.environ.get("POSDATER_DELIVERY_MODE", "each").strip().lower()
+
 # How often the bot polls, in seconds.
 POLL_INTERVAL = int(os.environ.get("POSDATER_POLL_INTERVAL", "3600"))
 

@@ -1,8 +1,9 @@
 # Posdater
 
 Follows the people, tags, channels and blogs you care about, and shows you only
-the posts you haven't read yet — in the terminal, in a small web UI, or pushed
-to a Telegram channel.
+the posts you haven't read yet — in the terminal, in a web app you can install
+like a native one (with a built-in reader and offline support), or pushed to a
+Telegram channel.
 
 Medium, YouTube and ordinary blogs are all just RSS/Atom underneath, so they are
 all handled by the same code path.
@@ -24,13 +25,16 @@ python3 main.py                                  # interactive menu
 python3 main.py add @securitylit                 # kind inferred: Medium account
 python3 main.py add https://infosecwriteups.com/ # inferred: a feed (auto-discovered)
 python3 main.py add medium_tag "machine learning"        # tags need the kind
-python3 main.py add youtube https://www.youtube.com/channel/UCxxxxxxxxxxxxxxxxxxxxxx
+python3 main.py add https://www.youtube.com/@LiveOverflow   # inferred: YouTube
 python3 main.py fetch                            # check feeds, record what's new
 python3 main.py unread                           # what you haven't read
 python3 main.py read --all
 python3 main.py run --dry-run                    # what would go to Telegram
 python3 main.py doctor                           # what is broken, what is queued
 python3 main.py hide URL                         # remove a post for good
+python3 main.py star URL                         # save for later; `star` alone lists them
+python3 main.py rule mute crypto                 # filter out noise (see Filters)
+python3 main.py opml export subs.opml            # move to/from other feed readers
 ```
 
 ### Removing a post
@@ -67,8 +71,57 @@ Set `POSDATER_SEED_NEW_SOURCES=0` to make `--backfill` the default for every
 new source. The interactive menu asks either way.
 
 Source kinds: `medium_user`, `medium_tag`, `medium_publication`, `youtube`,
-`rss`. YouTube needs the `UC…` channel id — a `@handle` URL doesn't expose it;
-open the channel page and read `channelId` from the source.
+`rss`. For YouTube, a channel URL in any form works — `youtube.com/@name`,
+`/c/name`, `/user/name`, `/channel/UC…` or a bare `UC…` id. Handle URLs are
+looked up once, at follow time, to find the channel id the feed needs.
+
+### Saved for later
+
+`star` (☆ in the web UI, **★ Save** under a Telegram message, `s` on the
+keyboard) keeps a post in the **Saved** list. Saved posts are never pruned, and
+saving a post does not mark it read.
+
+```bash
+python3 main.py star URL            # save
+python3 main.py star --undo URL     # unsave
+python3 main.py star                # list what is saved
+```
+
+### Filters: mute and require
+
+A busy tag is mostly noise. Two kinds of rule cut it down as posts arrive:
+
+```bash
+python3 main.py rule mute crypto                             # everywhere
+python3 main.py rule mute "sponsored" --source python        # one source only
+python3 main.py rule require transformer --source machine-learning
+python3 main.py rule list
+python3 main.py rule remove 3
+```
+
+* **mute** drops a post that mentions the word or phrase.
+* **require** keeps only the posts of that one source that mention at least
+  one of its required phrases.
+
+Matching is case-insensitive on whole words (muting `AI` does not mute
+"maintain") over the title, author and excerpt. A filtered post is stored as
+read and never sent, so it is not re-judged on every fetch, and is still in
+**All** if you go looking. Adding a rule also clears matching posts from your
+current unread list; saved posts are never touched. The web UI has the same
+thing under *Manage → Filters*.
+
+### Import and export (OPML)
+
+```bash
+python3 main.py opml export subs.opml      # or no file for stdout
+python3 main.py opml import feedly.opml    # add --backfill to keep their posts unread
+```
+
+Imported feeds are not fetched on the spot — a few hundred feeds at once would
+trip every rate limit going. They are picked up by the next `fetch`/`run`, and
+that first fetch records what is already in each feed as seen, exactly as
+following it by hand would. Medium and YouTube feed URLs come back as proper
+Medium/YouTube sources, so they dedupe against what you already follow.
 
 ## Telegram
 
@@ -136,6 +189,20 @@ Skipping only clears the *delivery* queue. The posts stay unread and readable
 in the web UI. Set `POSDATER_MAX_POST_AGE_DAYS` to apply the cutoff on every
 run, which is the sane setting for a timer.
 
+### Digest mode
+
+One message per post is right for a trickle and wrong for a flood. Digest mode
+rolls everything queued into a few list messages, grouped by source:
+
+```bash
+python3 main.py run --digest          # this run
+export POSDATER_DELIVERY_MODE=digest  # every run (e.g. in the systemd unit)
+```
+
+The same no-duplicates guarantees hold, per message: a message's posts are
+marked delivered only once Telegram accepts it. Digest messages carry no
+buttons, since one button cannot say which post it means.
+
 ## Web UI
 
 ```bash
@@ -160,11 +227,52 @@ uvicorn api.main:app --host 127.0.0.1 --port 8000
   at once. A progress bar shows which feed is being read and how far along it
   is, and **posts appear as each feed lands** — the first ones show up in about
   a second even though a full 36-source pass takes a minute. Reloading the page
-  mid-pass rejoins the running job rather than starting a second one.
+  mid-pass rejoins the running job rather than starting a second one. Posts
+  fetched by the systemd timer while the page is open show up as a
+  "N new posts" pill.
+- **Reader.** Click a post to read it right there: the feed's own body, cleaned
+  up, with the lead image and reading time. Opening a post marks it read; `j`/`k`
+  move to the next/previous one. Medium *account* and *publication* feeds carry
+  whole posts; Medium *tag* feeds carry only a teaser, so the reader shows that
+  with a link to the original. Right-to-left text (Persian, Arabic) is laid out
+  right-to-left automatically.
+- **Cards** show the excerpt and a thumbnail, when the feed has them.
+- **🎲 Surprise me** (`d`) opens a random unread post.
+- **Saved**, **Filters** and **Import / export** — see above.
+- **Reading chart**: posts you read per day, last two weeks.
+- **Light / dark / auto** theme (◐).
+- **Keyboard**: `j` `k` move, `o`/`Enter` read, `v` open original, `m` read/unread,
+  `s` save, `x` remove, `d` surprise, `r` check feeds, `/` search, `1`–`4` switch
+  tabs, `?` lists them all.
 
 The page itself does no network I/O — it reads SQLite, so it loads instantly no
 matter how many sources you follow. The write endpoints are unauthenticated;
 keep it bound to `127.0.0.1`.
+
+### Install it as an app (PWA)
+
+Open `http://127.0.0.1:8000` in Chrome, Edge or Brave and use **Install** (the
+icon at the right of the address bar, or the *Install Posdater as an app* bar
+the page shows). It then runs in its own window with its own icon, and:
+
+- **opens offline** — the app shell is cached, and so is the last list you
+  saw and every post you opened in the reader. A banner says when you are
+  looking at a cached copy; changes need the server;
+- shows the **unread count on its icon** (where the OS supports app badges);
+- can **notify** you when a check finds new posts while it is in the
+  background (🔔 in the sidebar asks for permission);
+- has jump-list **shortcuts**: Unread, Saved, Surprise me;
+- on Android, appears in the **share sheet**: share a blog, Medium profile or
+  YouTube channel to Posdater and the Follow box opens pre-filled.
+
+Service workers only run on `localhost` or over HTTPS. To use it from your
+phone, put it behind HTTPS (Tailscale Serve, Caddy, or a reverse proxy with a
+certificate) — and since the API has no authentication, only on a network you
+trust. The icons are generated by `tools/make_icons.py` (standard library only).
+
+Feed bodies are third-party HTML. They are sanitised against an allow-list on
+the way in (and again on the way out), and the page sends a strict
+Content-Security-Policy, so a hostile feed cannot run script in the app.
 
 ## Upgrading from the JSON version
 
@@ -202,6 +310,7 @@ Your original `db/medium.json` is left untouched.
 | `POSDATER_SEND_INTERVAL` | `3` | seconds between Telegram messages |
 | `POSDATER_MAX_POST_AGE_DAYS` | `0` (off) | never deliver posts older than this |
 | `POSDATER_BACKLOG_WARN_AT` | `100` | warn when this many posts are queued |
+| `POSDATER_DELIVERY_MODE` | `each` | `digest` sends the queue as a few list messages |
 | `POSDATER_POLL_INTERVAL` | `3600` | daemon-mode poll interval |
 
 ## Layout
@@ -210,7 +319,8 @@ Your original `db/medium.json` is left untouched.
 posdater/       core: sources -> feeds -> store -> notify, tied together by service
 main.py         CLI
 services/       telegram_bot.py: --once for a timer, or a polling daemon
-api/            FastAPI + Jinja2 web UI
+api/            FastAPI web UI + PWA (templates/, static/: app.js, app.css, sw.js, manifest)
+tools/          make_icons.py: regenerates the app icons
 tests/          python3 -m unittest discover -s tests
 ```
 

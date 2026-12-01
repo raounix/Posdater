@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import html
 import logging
 import os
+import re
 import threading
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
@@ -19,6 +21,7 @@ from urllib.parse import urljoin, urlparse
 import requests
 
 from . import config
+from .htmlclean import excerpt, safe_url as _safe_media_url, sanitize, to_text
 from .sources import Source
 
 log = logging.getLogger(__name__)
@@ -26,6 +29,7 @@ log = logging.getLogger(__name__)
 ATOM = "{http://www.w3.org/2005/Atom}"
 DC = "{http://purl.org/dc/elements/1.1/}"
 MEDIA = "{http://search.yahoo.com/mrss/}"
+CONTENT = "{http://purl.org/rss/1.0/modules/content/}"
 
 # Feeds are a few hundred KB at most; refuse anything wildly larger rather than
 # handing an unbounded document to the XML parser.
@@ -122,6 +126,11 @@ class Post:
     # Telegram callback_data is capped at 64 bytes and a fifth of the guids are
     # longer than that, so the row id is what travels in an inline button.
     row_id: int | None = None
+    # Plain-text excerpt, sanitised HTML body, and a lead image -- whatever the
+    # feed carried. All optional: plenty of feeds publish titles only.
+    summary: str | None = None
+    content: str | None = None
+    image: str | None = None
 
 
 class FeedError(RuntimeError):
@@ -190,13 +199,47 @@ def _rss_item(item: ET.Element) -> Post | None:
     # fallback. The title is deliberately never used -- editing a title must not
     # resurrect a post you have already seen.
     guid = _text(item.find("guid")) or url
+    description = _text(item.find("description"))
+    body = _text(item.find(f"{CONTENT}encoded")) or description
+    summary, content, image = _body_fields(description or body, body, url)
     return Post(
         guid=guid,
         title=title,
         url=url,
         author=_text(item.find(f"{DC}creator")) or _text(item.find("author")),
         published=_to_iso(_text(item.find("pubDate"))),
+        summary=summary,
+        content=content,
+        image=_media_image(item) or image,
     )
+
+
+# Medium closes every excerpt with "Continue reading on Medium »".
+_CONTINUE_READING = re.compile(r"\s*Continue reading on .{1,120}?»\s*$")
+
+
+def _body_fields(summary_src: str | None, body_src: str | None,
+                 base: str) -> tuple[str | None, str | None, str | None]:
+    """Excerpt, sanitised body, and the body's first image."""
+    content, image = sanitize(body_src, base) if body_src else ("", None)
+    summary = excerpt(_CONTINUE_READING.sub("", to_text(summary_src))) if summary_src else ""
+    return summary or None, content or None, image
+
+
+def _media_image(element: ET.Element) -> str | None:
+    """A thumbnail from Media RSS or an image enclosure, if the feed has one."""
+    for el in element.iter():
+        if el.tag == f"{MEDIA}thumbnail" and _safe_media_url(el.get("url")):
+            return _safe_media_url(el.get("url"))
+    for el in element.iter():
+        if el.tag == f"{MEDIA}content" and (el.get("medium") == "image"
+                                            or (el.get("type") or "").startswith("image/")):
+            if _safe_media_url(el.get("url")):
+                return _safe_media_url(el.get("url"))
+    for el in element.findall("enclosure"):
+        if (el.get("type") or "").startswith("image/") and _safe_media_url(el.get("url")):
+            return _safe_media_url(el.get("url"))
+    return None
 
 
 def _atom_entry(entry: ET.Element) -> Post | None:
@@ -215,7 +258,19 @@ def _atom_entry(entry: ET.Element) -> Post | None:
     published = _to_iso(
         _text(entry.find(f"{ATOM}published")) or _text(entry.find(f"{ATOM}updated"))
     )
-    return Post(guid=guid, title=title, url=url, author=author, published=published)
+    summary_src = _text(entry.find(f"{ATOM}summary"))
+    body_src = _text(entry.find(f"{ATOM}content"))
+    group = entry.find(f"{MEDIA}group")
+    if group is not None and not (summary_src or body_src):
+        # YouTube: the description lives in media:group, as plain text.
+        desc = _text(group.find(f"{MEDIA}description"))
+        if desc:
+            summary_src = desc
+            body_src = "".join(f"<p>{html.escape(line)}</p>"
+                               for line in desc.splitlines() if line.strip())
+    summary, content, image = _body_fields(summary_src or body_src, body_src or summary_src, url)
+    return Post(guid=guid, title=title, url=url, author=author, published=published,
+                summary=summary, content=content, image=_media_image(entry) or image)
 
 
 def _get(url: str, getter) -> bytes:
@@ -282,9 +337,7 @@ def _get(url: str, getter) -> bytes:
 def fetch(source: Source, session: requests.Session | None = None) -> list[Post]:
     """Fetch and parse one source. Raises :class:`FeedError` on any failure."""
     body = _get(source.feed_url, session or requests)
-    return [
-        Post(p.guid, p.title, p.url, p.author, p.published, source.id) for p in parse(body)
-    ]
+    return [replace(p, source_id=source.id) for p in parse(body)]
 
 
 def fetch_all(
@@ -456,3 +509,44 @@ def _candidate_paths(url: str) -> list[str]:
             seen.add(candidate)
             unique.append(candidate)
     return unique
+
+
+_YT_ID_PATTERNS = (
+    re.compile(r'<link rel="canonical" href="https://www\.youtube\.com/channel/(UC[A-Za-z0-9_-]{22})"'),
+    re.compile(r'"externalId":"(UC[A-Za-z0-9_-]{22})"'),
+    re.compile(r'"channelId":"(UC[A-Za-z0-9_-]{22})"'),
+    re.compile(r'<meta itemprop="(?:channelId|identifier)" content="(UC[A-Za-z0-9_-]{22})"'),
+)
+MAX_PAGE_BYTES = 3 * 1024 * 1024
+
+
+def resolve_youtube_channel(page_url: str, session: requests.Session | None = None) -> str:
+    """Read the ``UC…`` channel id out of a channel page (``/@handle``, ``/c/…``).
+
+    YouTube only publishes feeds by channel id, and a handle URL does not
+    contain one -- but the page itself does, in its canonical link. The
+    consent cookie keeps EU visitors from getting an interstitial instead.
+    """
+    if _host_of(page_url) not in ("youtube.com", "www.youtube.com", "m.youtube.com"):
+        raise FeedError(f"{page_url} is not a youtube.com URL")
+    getter = session or requests
+    try:
+        response = getter.get(
+            page_url, timeout=config.HTTP_TIMEOUT, stream=True,
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Posdater",
+                     "Accept-Language": "en"},
+            cookies={"CONSENT": "YES+1", "SOCS": "CAI"},
+        )
+        try:
+            response.raise_for_status()
+            body = response.raw.read(MAX_PAGE_BYTES, decode_content=True)
+        finally:
+            response.close()
+    except requests.RequestException as exc:
+        raise FeedError(f"could not open {page_url}: {exc}") from exc
+    text = body.decode("utf-8", errors="replace")
+    for pattern in _YT_ID_PATTERNS:
+        match = pattern.search(text)
+        if match:
+            return match.group(1)
+    raise FeedError(f"no channel id found on {page_url}")

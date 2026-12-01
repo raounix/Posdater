@@ -5,13 +5,18 @@ from __future__ import annotations
 import hashlib
 import logging
 import time
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from xml.sax.saxutils import quoteattr
 
-from .feeds import FeedError, Post, discover_feed_url, fetch, fetch_all
-from . import config
+from .feeds import (FeedError, Post, discover_feed_url, fetch, fetch_all,
+                    resolve_youtube_channel)
+from . import config, rules as rules_mod
 from .lock import delivery_lock
-from .notify import AmbiguousDelivery, DeliveryError
-from .sources import RSS, Source, normalize
+from .notify import AmbiguousDelivery, DeliveryError, format_digest
+from .sources import (KIND_LABELS, RSS, YOUTUBE, InvalidSource, Source, from_feed_url,
+                      normalize, youtube_page_url)
 from .store import Store
 
 log = logging.getLogger(__name__)
@@ -64,10 +69,12 @@ def refresh(store: Store, report: RunReport | None = None, batch: int | None = N
         log.info("Checking %s of %s sources this pass.", len(sources), total)
 
     marks = store.legacy_marks()
+    active_rules = store.rules()
+    unseeded = store.unseeded_source_ids()
 
     def handle(event) -> None:
         if event.posts:
-            fresh = _ingest(store, event.posts, marks)
+            fresh = _ingest(store, event.posts, marks, active_rules, unseeded)
             report.new += len(fresh)
             if fresh and on_new:
                 on_new(fresh)
@@ -84,6 +91,8 @@ def refresh(store: Store, report: RunReport | None = None, batch: int | None = N
     for source in sources:
         if source.id not in failed_ids:
             store.clear_legacy_marks(source.id)
+            if source.id in unseeded:
+                store.mark_seeded(source.id)
 
     # Advance the rotation for everything we attempted, successful or not.
     store.touch_sources(s.id for s in sources)
@@ -96,8 +105,32 @@ def refresh(store: Store, report: RunReport | None = None, batch: int | None = N
     return report
 
 
-def _ingest(store: Store, posts: list[Post], marks: dict[int, set[str]] | None = None) -> list[Post]:
-    """Record posts, respecting any pre-2.0 read markers still on file."""
+def _ingest(store: Store, posts: list[Post], marks: dict[int, set[str]] | None = None,
+            active_rules: list[dict] | None = None,
+            unseeded: set[int] | None = None) -> list[Post]:
+    """Record posts. Returns only the ones that are genuinely new *and* wanted.
+
+    Three things route a post straight to "seen" instead:
+
+    * its source is still waiting to be seeded (added by an OPML import), so
+      this first fetch is its backlog, not news;
+    * a mute/require rule filters it out;
+    * a pre-2.0 read marker says you already read it.
+    """
+    unseeded = store.unseeded_source_ids() if unseeded is None else unseeded
+    if unseeded:
+        backlog = [p for p in posts if p.source_id in unseeded]
+        if backlog:
+            store.ingest(backlog, mark_seen=True)
+            posts = [p for p in posts if p.source_id not in unseeded]
+
+    active_rules = store.rules() if active_rules is None else active_rules
+    if active_rules:
+        posts, filtered = rules_mod.split(posts, active_rules)
+        if filtered:
+            # Stored as seen so a refetch does not re-judge them as new.
+            store.ingest(filtered, mark_seen=True)
+
     marks = store.legacy_marks() if marks is None else marks
     if not marks:
         return store.ingest(posts)
@@ -143,14 +176,17 @@ def refresh_source(store: Store, source_id: int,
         log.exception("%s: unexpected failure", source.display)
 
     report.fetched = len(posts)
+    unseeded = store.unseeded_source_ids()
     if posts:
-        fresh = _ingest(store, posts, store.legacy_marks())
+        fresh = _ingest(store, posts, store.legacy_marks(), unseeded=unseeded)
         report.new = len(fresh)
         if fresh and on_new:
             on_new(fresh)
 
     if error is None:
         store.clear_legacy_marks(source.id)
+        if source.id in unseeded:
+            store.mark_seeded(source.id)
     else:
         report.failed_feeds.append((source.display, error))
 
@@ -168,6 +204,7 @@ def deliver(
     on_send=None,
     max_age_days: int | None = None,
     lock: bool = True,
+    digest: bool | None = None,
 ) -> RunReport:
     """Send everything still pending.
 
@@ -187,7 +224,7 @@ def deliver(
     if lock:
         with delivery_lock():
             return deliver(store, notifier, report, limit, interval,
-                           on_send, max_age_days, lock=False)
+                           on_send, max_age_days, lock=False, digest=digest)
     report = report or RunReport()
     interval = config.SEND_INTERVAL if interval is None else interval
     max_age_days = config.MAX_POST_AGE_DAYS if max_age_days is None else max_age_days
@@ -204,6 +241,9 @@ def deliver(
         return report
 
     labels = {s.id: s.display for s in store.sources(active_only=False)}
+    digest = config.DELIVERY_MODE == "digest" if digest is None else digest
+    if digest:
+        return _deliver_digest(store, notifier, report, pending, labels, interval, on_send)
     log.info("Delivering %s pending post(s).", len(pending))
 
     for index, post in enumerate(pending):
@@ -232,13 +272,53 @@ def deliver(
     return report
 
 
+def _deliver_digest(store: Store, notifier, report: RunReport, pending: list[Post],
+                    labels: dict, interval: float, on_send) -> RunReport:
+    """Send the queue as a few list messages instead of one message per post.
+
+    Same guarantees as per-post delivery, at message granularity: a message's
+    posts are marked delivered only once Telegram accepts it, an uncertain send
+    is marked rather than retried, and a hard failure stops the run with the
+    rest still queued.
+    """
+    messages = format_digest(pending, labels)
+    log.info("Delivering %s post(s) as %s digest message(s).", len(pending), len(messages))
+    done = 0
+    for index, (text, posts) in enumerate(messages):
+        guids = [p.guid for p in posts]
+        error = None
+        try:
+            notifier.send(text, preview=False)
+        except AmbiguousDelivery as exc:
+            store.mark_delivered(guids)
+            error = f"uncertain: {exc}"
+            report.failed_sends.append((f"digest of {len(posts)}", error))
+        except DeliveryError as exc:
+            error = str(exc)
+            log.error("Could not deliver a digest: %s", exc)
+            report.failed_sends.append((f"digest of {len(posts)}", error))
+        else:
+            store.mark_delivered(guids)
+            report.delivered += len(posts)
+        for post in posts:
+            done += 1
+            if on_send:
+                on_send(done, len(pending), post, error)
+        if error and not error.startswith("uncertain"):
+            break
+        if interval and index + 1 < len(messages):
+            time.sleep(interval)
+    return report
+
+
 def run_once(store: Store, notifier, limit: int = 50, interval: float | None = None,
              batch: int | None = None, on_progress=None, on_new=None,
-             on_send=None, max_age_days: int | None = None) -> RunReport:
+             on_send=None, max_age_days: int | None = None,
+             digest: bool | None = None) -> RunReport:
     report = RunReport()
     refresh(store, report, batch=batch, on_progress=on_progress, on_new=on_new)
     deliver(store, notifier, report, limit=limit, interval=interval,
-            on_send=on_send, max_age_days=max_age_days)
+            on_send=on_send, max_age_days=max_age_days, digest=digest)
     return report
 
 
@@ -270,6 +350,10 @@ def add_source(
       JSON-to-SQLite migration.
     """
     backfill = (not config.SEED_NEW_SOURCES) if backfill is None else backfill
+    if kind == YOUTUBE and youtube_page_url(value):
+        # A handle (@name) or /c/ URL: YouTube's feeds only take the UC… id,
+        # which the channel page carries.
+        value = resolve_youtube_channel(youtube_page_url(value))
     if kind == RSS:
         # Accept a homepage, not just a feed URL: resolve it before storing so
         # the DB always holds something we can actually fetch.
@@ -294,5 +378,100 @@ def add_source(
         store.clear_legacy_marks(source.id)
         return source, seen, pending
 
-    recorded = len(store.ingest(posts, mark_seen=not backfill))
-    return (source, 0, recorded) if backfill else (source, recorded, 0)
+    if not backfill:
+        recorded = len(store.ingest(posts, mark_seen=True))
+        return source, recorded, 0
+    fresh = _ingest(store, posts, marks={}, unseeded=set())
+    return source, len(posts) - len(fresh), len(fresh)
+
+
+def apply_rules_to_unread(store: Store) -> int:
+    """Run the current rules over what is already unread. Returns posts filtered."""
+    active = store.rules()
+    if not active:
+        return 0
+    _, filtered = rules_mod.split(store.unread_for_filtering(), active)
+    return store.mark_filtered(p.guid for p in filtered)
+
+
+# ------------------------------------------------------------------------ OPML
+
+
+def export_opml(store: Store) -> str:
+    """Every followed source as OPML 2.0, the format every feed reader imports."""
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<opml version="2.0">',
+        "  <head>",
+        "    <title>Posdater subscriptions</title>",
+        f"    <dateCreated>{datetime.now(timezone.utc):%a, %d %b %Y %H:%M:%S} GMT</dateCreated>",
+        "  </head>",
+        "  <body>",
+    ]
+    by_kind: dict[str, list[Source]] = {}
+    for source in store.sources(active_only=True):
+        by_kind.setdefault(source.kind, []).append(source)
+    for kind, items in by_kind.items():
+        lines.append(f"    <outline text={quoteattr(KIND_LABELS.get(kind, kind))}>")
+        for source in items:
+            name = source.label or source.value
+            lines.append(
+                f"      <outline type=\"rss\" text={quoteattr(name)} title={quoteattr(name)} "
+                f"xmlUrl={quoteattr(source.feed_url)} posdaterKind={quoteattr(kind)}/>")
+        lines.append("    </outline>")
+    lines += ["  </body>", "</opml>", ""]
+    return "\n".join(lines)
+
+
+@dataclass
+class ImportReport:
+    added: list[str] = field(default_factory=list)
+    existing: list[str] = field(default_factory=list)
+    invalid: list[tuple[str, str]] = field(default_factory=list)
+
+
+MAX_OPML_BYTES = 2 * 1024 * 1024
+
+
+def import_opml(store: Store, data: bytes | str, backfill: bool | None = None) -> ImportReport:
+    """Follow every feed in an OPML file, without fetching any of them now.
+
+    Fetching a few hundred feeds inline would take minutes and trip every rate
+    limit there is. Instead each source is stored unseeded: the next normal
+    pass fetches it and, unless ``backfill``, records what it finds as already
+    seen -- exactly what following it by hand would have done.
+    """
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    if len(data) > MAX_OPML_BYTES:
+        raise ValueError("That OPML file is larger than 2 MB.")
+    if b"<!ENTITY" in data or b"<!DOCTYPE" in data:
+        raise ValueError("OPML with a DOCTYPE or entity declarations is not accepted.")
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as exc:
+        raise ValueError(f"Not a valid OPML file: {exc}") from exc
+    if root.tag.lower() != "opml":
+        raise ValueError("Not an OPML file (no <opml> root element).")
+
+    backfill = (not config.SEED_NEW_SOURCES) if backfill is None else backfill
+    report = ImportReport()
+    for outline in root.iter("outline"):
+        url = outline.get("xmlUrl") or outline.get("xmlurl")
+        if not url:
+            continue
+        try:
+            kind, value = from_feed_url(url)
+        except InvalidSource as exc:
+            report.invalid.append((url, str(exc)))
+            continue
+        if store.find_source(kind, value):
+            report.existing.append(value)
+            continue
+        try:
+            source = store.add_source(kind, value, seeded=backfill)
+        except ValueError as exc:
+            report.invalid.append((url, str(exc)))
+            continue
+        report.added.append(source.display)
+    return report

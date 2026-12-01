@@ -1,4 +1,4 @@
-"""Handle taps on the "Mark read" button attached to delivered posts.
+"""Handle taps on the "Mark read" and "Save" buttons attached to delivered posts.
 
 Without this the loop is open: you read a post in Telegram, but the database
 never hears about it, so the web UI keeps showing it as unread forever.
@@ -25,7 +25,8 @@ def handle_callback(store: Store, notifier: TelegramNotifier, query: dict) -> st
     data = (query.get("data") or "").strip()
     callback_id = query.get("id", "")
 
-    if not data.startswith("r:"):
+    action = data[:2]
+    if action not in ("r:", "s:"):
         notifier.answer_callback(callback_id)
         return None
 
@@ -35,16 +36,26 @@ def handle_callback(store: Store, notifier: TelegramNotifier, query: dict) -> st
         notifier.answer_callback(callback_id, "Unrecognised button.")
         return None
 
-    title = store.mark_read_by_row(row_id)
+    if action == "s:":
+        title = store.star_by_row(row_id)
+        done, marker = "Saved for later", "★ saved"
+    else:
+        title = store.mark_read_by_row(row_id)
+        done, marker = "Marked read", "✓ read"
     if title is None:
         notifier.answer_callback(callback_id, "That post is no longer in the database.")
         return None
 
-    notifier.answer_callback(callback_id, "Marked read")
+    notifier.answer_callback(callback_id, done)
     message = query.get("message") or {}
     chat = (message.get("chat") or {}).get("id")
     if chat and message.get("message_id"):
-        notifier.strike_message(chat, message["message_id"])
+        if action == "s:":
+            # Saving keeps the Mark-read button: you saved it *because* you
+            # have not read it yet.
+            notifier.mark_saved(chat, message["message_id"], row_id)
+        else:
+            notifier.strike_message(chat, message["message_id"])
     return title
 
 

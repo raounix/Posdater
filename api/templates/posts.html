@@ -2,207 +2,42 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Posdater</title>
-  <style>
-    :root {
-      --bg:#f4f6f8; --panel:#fff; --fg:#161a1d; --muted:#6b757f; --faint:#9aa3ad;
-      --line:#e2e6ea; --accent:#2563eb; --accent-soft:#e8efff;
-      --ok:#15803d; --warn:#b45309; --danger:#b91c1c; --radius:10px;
-    }
-    :root:not([data-theme="light"]) {}
-    @media (prefers-color-scheme: dark) {
-      :root:not([data-theme="light"]) {
-        --bg:#101316; --panel:#191d21; --fg:#e7eaec; --muted:#98a1ab; --faint:#6d767f;
-        --line:#282e34; --accent:#5b9bff; --accent-soft:#17233a;
-        --ok:#4ade80; --warn:#fbbf24; --danger:#f87171;
-      }
-    }
-    * { box-sizing:border-box; }
-    body { margin:0; background:var(--bg); color:var(--fg);
-           font:15px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
-    a { color:inherit; }
-    .layout { display:grid; grid-template-columns:250px 1fr; gap:22px;
-              max-width:1180px; margin:0 auto; padding:20px 18px 70px; }
-    @media (max-width:860px){ .layout{ grid-template-columns:1fr; } aside{ order:2; } }
-
-    /* ---------- top bar ---------- */
-    .topbar { position:sticky; top:0; z-index:20; background:var(--bg);
-              border-bottom:1px solid var(--line); }
-    .topbar-inner { max-width:1180px; margin:0 auto; padding:12px 18px;
-                    display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
-    .brand { font-weight:700; font-size:1.1rem; letter-spacing:-.01em; margin-right:2px; }
-    .badge { background:var(--accent-soft); color:var(--accent); border-radius:999px;
-             padding:2px 9px; font-size:.78rem; font-weight:600; }
-    .search { position:relative; flex:1; min-width:200px; }
-    .search input { width:100%; padding:9px 34px 9px 34px; font:inherit;
-                    border:1px solid var(--line); border-radius:999px;
-                    background:var(--panel); color:var(--fg); }
-    .search input:focus { outline:2px solid var(--accent); outline-offset:-1px; border-color:transparent; }
-    .search .icon { position:absolute; left:11px; top:50%; transform:translateY(-50%);
-                    color:var(--faint); pointer-events:none; }
-    .search .clear { position:absolute; right:6px; top:50%; transform:translateY(-50%);
-                     border:none; background:none; color:var(--faint); cursor:pointer;
-                     font-size:1.05rem; padding:2px 6px; border-radius:50%; display:none; }
-    .search .clear:hover { color:var(--fg); }
-    kbd { border:1px solid var(--line); border-bottom-width:2px; border-radius:4px;
-          padding:0 4px; font:600 .72rem/1.5 ui-monospace,monospace; color:var(--muted); }
-
-    button { font:inherit; padding:8px 13px; border:1px solid var(--line);
-             border-radius:8px; background:var(--panel); color:var(--fg); cursor:pointer;
-             display:inline-flex; align-items:center; gap:7px; }
-    button:hover:not(:disabled){ border-color:var(--accent); color:var(--accent); }
-    button:disabled { opacity:.55; cursor:default; }
-    button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
-    button.primary:hover:not(:disabled){ color:#fff; filter:brightness(1.08); }
-    button.ghost { border:none; background:none; color:var(--muted); padding:4px 7px; font-size:.85rem; }
-    button.ghost:hover { color:var(--danger); }
-
-    /* ---------- progress ---------- */
-    .progress { display:none; max-width:1180px; margin:0 auto; padding:0 18px 12px; }
-    .progress.on { display:block; }
-    .track { height:5px; background:var(--line); border-radius:999px; overflow:hidden; }
-    .fill { height:100%; width:0; background:var(--accent); border-radius:999px;
-            transition:width .28s ease; }
-    .fill.indet { width:35%; animation:slide 1.1s ease-in-out infinite; }
-    @keyframes slide { 0%{margin-left:-35%} 100%{margin-left:100%} }
-    .progress-meta { display:flex; justify-content:space-between; gap:10px;
-                     font-size:.82rem; color:var(--muted); margin-top:6px; }
-    .progress-meta .who { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-
-    /* ---------- sidebar ---------- */
-    aside h3 { font-size:.72rem; text-transform:uppercase; letter-spacing:.08em;
-               color:var(--faint); margin:0 0 8px; }
-    .filters { list-style:none; margin:0 0 22px; padding:0; }
-    .filters li { margin-bottom:2px; }
-    .filters button { width:100%; justify-content:space-between; border:none;
-                      background:none; padding:6px 9px; border-radius:7px;
-                      color:var(--muted); font-size:.9rem; text-align:left; }
-    .filters button:hover { background:var(--panel); color:var(--fg); }
-    .filters button.active { background:var(--accent-soft); color:var(--accent); font-weight:600; }
-    .filters .n { font-size:.78rem; opacity:.8; font-variant-numeric:tabular-nums; }
-    .filters li { display:flex; align-items:center; gap:2px; }
-    .filters li > button[data-source] { flex:1; min-width:0; }
-    /* One-source refresh. Hidden until hover on a pointer device; always shown
-       on touch, where there is no hover to reveal it. */
-    /* `.filters button` sets width:100%, which as a flex-basis would let this
-       swallow the row and squeeze the name to nothing. Keep it intrinsic. */
-    .filters .one { flex:0 0 auto; width:auto; border:none; background:none;
-                    color:var(--faint); padding:5px 7px; border-radius:6px;
-                    font-size:.9rem; line-height:1; justify-content:center;
-                    opacity:0; transition:opacity .12s, color .12s; }
-    .filters li:hover .one, .filters .one:focus-visible { opacity:1; }
-    @media (hover:none) { .filters .one { opacity:1; } }
-    .filters .one:hover:not(:disabled) { color:var(--accent); background:var(--panel); }
-    .filters .one.spinning { opacity:1; color:var(--accent);
-                             animation:spin .8s linear infinite; }
-    .filters .one.failed { opacity:1; color:var(--danger); }
-    @keyframes spin { to { transform:rotate(360deg); } }
-    .src-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-    .addbox { background:var(--panel); border:1px solid var(--line);
-              border-radius:var(--radius); padding:12px; }
-    .addbox select, .addbox input { width:100%; padding:7px 9px; font:inherit; margin-bottom:7px;
-                                    border:1px solid var(--line); border-radius:7px;
-                                    background:var(--bg); color:var(--fg); }
-    .addbox label { display:flex; align-items:center; gap:7px; font-size:.84rem;
-                    color:var(--muted); margin-bottom:9px; }
-    .addbox button { width:100%; justify-content:center; }
-
-    /* ---------- posts ---------- */
-    .toolbar { display:flex; gap:8px; align-items:center; margin-bottom:14px; flex-wrap:wrap; }
-    .toolbar .spacer { flex:1; }
-    .seg { display:inline-flex; border:1px solid var(--line); border-radius:8px; overflow:hidden; }
-    .seg button { border:none; border-radius:0; padding:7px 12px; font-size:.87rem; color:var(--muted); }
-    .seg button.active { background:var(--accent-soft); color:var(--accent); font-weight:600; }
-    .post { background:var(--panel); border:1px solid var(--line); border-radius:var(--radius);
-            padding:13px 15px; margin-bottom:9px; display:flex; gap:12px; align-items:flex-start;
-            transition:opacity .22s, transform .22s, border-color .15s; }
-    .post:hover { border-color:var(--accent); }
-    .post.done { opacity:.32; }
-    .post-acts { display:flex; gap:2px; align-items:center; flex-shrink:0; }
-    .post-acts .js-hide:hover { color:var(--danger); }
-    .post-acts .js-unhide { color:var(--accent); }
-    .post.leaving { opacity:0; transform:translateX(18px); }
-    .seg .count { margin-left:5px; font-size:.75rem; opacity:.75;
-                  font-variant-numeric:tabular-nums; }
-    .post.fresh { animation:pop .4s ease; }
-    @keyframes pop { from{ opacity:0; transform:translateY(-7px);} to{opacity:1;transform:none;} }
-    .post .body { flex:1; min-width:0; }
-    .post .title { font-weight:600; text-decoration:none; display:block; }
-    .post .title:hover { color:var(--accent); text-decoration:underline; }
-    .post .meta { color:var(--muted); font-size:.83rem; margin-top:4px;
-                  display:flex; gap:7px; flex-wrap:wrap; align-items:center; }
-    .chip { background:var(--bg); border:1px solid var(--line); border-radius:999px;
-            padding:1px 8px; font-size:.76rem; color:var(--muted); }
-    mark { background:var(--accent-soft); color:var(--accent); border-radius:3px; padding:0 2px; }
-    .empty { color:var(--muted); background:var(--panel); border:1px dashed var(--line);
-             border-radius:var(--radius); padding:38px 20px; text-align:center; }
-    .empty strong { color:var(--fg); }
-    .skeleton { background:var(--panel); border:1px solid var(--line); border-radius:var(--radius);
-                padding:13px 15px; margin-bottom:9px; }
-    .skeleton div { height:11px; border-radius:5px; margin-bottom:8px;
-                    background:linear-gradient(90deg,var(--line) 25%,var(--bg) 50%,var(--line) 75%);
-                    background-size:200% 100%; animation:shimmer 1.3s infinite; }
-    @keyframes shimmer { from{background-position:200% 0} to{background-position:-200% 0} }
-    /* ---------- manage sources dialog ---------- */
-    .side-head { display:flex; align-items:baseline; justify-content:space-between; gap:8px; }
-    .side-head button { border:none; background:none; color:var(--accent); padding:0 0 8px;
-                        font-size:.76rem; text-transform:uppercase; letter-spacing:.06em; }
-    .side-head button:hover { text-decoration:underline; }
-    .backdrop { position:fixed; inset:0; background:rgba(0,0,0,.45); display:none;
-                z-index:60; padding:24px 16px; overflow-y:auto; }
-    .backdrop.on { display:block; }
-    .modal { background:var(--panel); border:1px solid var(--line); border-radius:14px;
-             max-width:640px; margin:4vh auto; box-shadow:0 18px 50px rgba(0,0,0,.3); }
-    .modal header { display:flex; align-items:center; justify-content:space-between;
-                    padding:16px 18px; border-bottom:1px solid var(--line); }
-    .modal header h2 { margin:0; font-size:1.05rem; }
-    .modal header button { border:none; background:none; font-size:1.3rem; color:var(--muted);
-                           padding:0 4px; line-height:1; }
-    .modal .scroll { max-height:62vh; overflow-y:auto; padding:6px 0; }
-    .modal footer { padding:11px 18px; border-top:1px solid var(--line);
-                    color:var(--muted); font-size:.82rem; }
-    .grp { padding:12px 18px 4px; font-size:.7rem; text-transform:uppercase;
-           letter-spacing:.08em; color:var(--faint); }
-    .srow { display:flex; align-items:center; gap:10px; padding:8px 18px; }
-    .srow:hover { background:var(--bg); }
-    .srow .name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis;
-                  white-space:nowrap; font-weight:500; }
-    .srow .nums { color:var(--muted); font-size:.8rem; font-variant-numeric:tabular-nums;
-                  white-space:nowrap; }
-    .srow .acts { display:flex; gap:4px; }
-    .srow .acts button { padding:4px 9px; font-size:.8rem; }
-    .srow.confirming { background:color-mix(in srgb, var(--danger) 9%, transparent); }
-    .srow .danger { color:var(--danger); border-color:var(--danger); }
-    .srow.gone { opacity:.4; }
-    .modal .empty { margin:18px; }
-
-    #toast { position:fixed; left:50%; bottom:22px; transform:translate(-50%,90px);
-             background:var(--fg); color:var(--bg); padding:9px 16px; border-radius:999px;
-             font-size:.87rem; transition:transform .25s ease; z-index:50; max-width:88vw; }
-    #toast.show { transform:translate(-50%,0); }
-    #toast.err { background:var(--danger); color:#fff; }
-    #toast button { margin-left:12px; padding:2px 10px; border-radius:999px;
-                    border:1px solid currentColor; background:none; color:inherit;
-                    font-size:.82rem; font-weight:600; }
-    #toast button:hover { color:inherit; border-color:currentColor; opacity:.85; }
-  </style>
+  <meta name="description" content="The posts you haven't read yet." />
+  <meta name="theme-color" content="#f4f6f8" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#101316" media="(prefers-color-scheme: dark)" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Posdater" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/static/app.css?v={{ v }}" />
+  <script src="/static/app.js?v={{ v }}" defer></script>
 </head>
 <body>
 
 <div class="topbar">
   <div class="topbar-inner">
-    <span class="brand">Posdater</span>
-    <span class="badge" id="unreadBadge">{{ stats.unread }} unread</span>
+    <button class="icon-btn menu-btn" id="menuBtn" title="Sources" aria-label="Show sources">☰</button>
+    <span class="brand"><img src="/static/icons/icon-192.png" alt="" width="22" height="22" />Posdater</span>
+    <span class="badge" id="unreadBadge">… unread</span>
     <div class="search">
-      <span class="icon">⌕</span>
-      <input id="q" type="search" placeholder="Search titles, authors, sources…"
-             autocomplete="off" spellcheck="false" />
-      <button class="clear" id="qClear" title="Clear">×</button>
+      <span class="icon" aria-hidden="true">⌕</span>
+      <input id="q" type="search" placeholder="Search titles, authors, excerpts…"
+             autocomplete="off" spellcheck="false" aria-label="Search posts" />
+      <button class="clear" id="qClear" title="Clear" aria-label="Clear search">×</button>
     </div>
-    <button class="primary" id="refresh">
-      <span id="refreshIcon">↻</span><span id="refreshLabel">Check feeds</span>
-    </button>
+    <div class="top-actions">
+      <button class="icon-btn" id="randomBtn" title="Surprise me: open a random unread post (d)" aria-label="Random unread post">🎲</button>
+      <button class="icon-btn" id="themeBtn" title="Theme" aria-label="Switch theme">◐</button>
+      <button class="icon-btn" id="helpBtn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
+      <button class="primary" id="refresh">
+        <span id="refreshIcon">↻</span><span id="refreshLabel">Check feeds</span>
+      </button>
+    </div>
   </div>
   <div class="progress" id="progress">
     <div class="track"><div class="fill" id="fill"></div></div>
@@ -211,639 +46,168 @@
       <span id="progressCount"></span>
     </div>
   </div>
+  <div class="offline" id="offline" hidden>You are offline. Showing what was cached; changes will not be saved.</div>
+  <button class="install" id="installBtn" hidden>Install Posdater as an app</button>
 </div>
 
 <div class="layout">
-  <aside>
+  <aside id="sidebar">
     <div class="side-head">
       <h3>Sources</h3>
-      <button id="manageBtn" title="Add or remove what you follow">Manage</button>
+      <button id="manageBtn" title="Add or remove what you follow, filters, import/export">Manage</button>
     </div>
     <ul class="filters" id="filters">
       <li><button class="active" data-source="">
-        <span class="src-name">All sources</span><span class="n" id="allCount">{{ stats.unread }}</span>
+        <span class="src-name">All sources</span><span class="n" id="allCount"></span>
       </button></li>
-      {% for s in sources %}
-        <li>
-          <button data-source="{{ s.id }}" title="{{ s.kind }}: {{ s.value }}">
-            <span class="src-name">{{ s.value }}</span><span class="n">{{ s.unread }}</span>
-          </button>
-          <button class="one" data-refresh="{{ s.id }}"
-                  title="Check only {{ s.value }}" aria-label="Check only {{ s.value }}">↻</button>
-        </li>
-      {% endfor %}
     </ul>
 
     <h3>Follow something</h3>
     <div class="addbox">
       <form id="addForm">
-        <select id="kind">
+        <select id="kind" aria-label="Kind of source">
           {% for key, label in kinds.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}
         </select>
-        <input id="value" type="text" placeholder="@handle, tag, UC… id, or URL" required />
+        <input id="value" type="text" placeholder="@handle, tag, channel URL, or site URL" required
+               aria-label="Source" />
         <label><input type="checkbox" id="backfill" /> Keep its existing posts unread</label>
         <button type="submit">Follow</button>
       </form>
     </div>
+
+    <h3 class="activity-head">Reading <span id="activityTotal"></span></h3>
+    <div class="activity" id="activity" role="img" aria-label="Posts read per day, last 14 days"></div>
+
+    <button class="link" id="notifyBtn" hidden>🔔 Notify me about new posts</button>
   </aside>
 
   <main>
     <div class="toolbar">
-      <div class="seg">
-        <button class="active" data-scope="unread">Unread</button>
-        <button data-scope="all">All</button>
-        <button data-scope="hidden" title="Posts you removed. They will not come back on refresh.">
-          Removed<span class="count" id="hiddenCount">{{ stats.hidden or 0 }}</span>
+      <div class="seg" role="tablist">
+        <button class="active" data-scope="unread" role="tab">Unread</button>
+        <button data-scope="all" role="tab">All</button>
+        <button data-scope="starred" role="tab" title="Saved for later">
+          ★ Saved<span class="count" id="starredCount"></span>
+        </button>
+        <button data-scope="hidden" role="tab" title="Posts you removed. They will not come back on refresh.">
+          Removed<span class="count" id="hiddenCount"></span>
         </button>
       </div>
       <span class="spacer"></span>
       <button id="readAll">Mark all read</button>
     </div>
-    <div id="list"></div>
+    <button class="newpill" id="newPill" hidden></button>
+    <div id="list" aria-live="polite"></div>
   </main>
 </div>
 
+<!-- Reader -->
+<div class="reader-backdrop" id="readerBackdrop"></div>
+<section class="reader" id="reader" aria-modal="true" role="dialog" aria-labelledby="readerTitle" hidden>
+  <header class="reader-bar">
+    <button class="icon-btn" id="readerClose" title="Close (Esc)" aria-label="Close">←</button>
+    <span class="spacer"></span>
+    <button class="icon-btn" id="readerPrev" title="Previous (k)" aria-label="Previous post">↑</button>
+    <button class="icon-btn" id="readerNext" title="Next (j)" aria-label="Next post">↓</button>
+    <button class="icon-btn" id="readerStar" title="Save for later (s)" aria-label="Save for later">☆</button>
+    <button class="icon-btn" id="readerUnread" title="Keep unread (m)" aria-label="Keep unread">●</button>
+    <a class="btn" id="readerOpen" target="_blank" rel="noopener noreferrer" title="Open the original (v)">Open ↗</a>
+  </header>
+  <div class="reader-scroll" id="readerScroll">
+    <article class="reader-body">
+      <div class="reader-meta" id="readerMeta"></div>
+      <h1 id="readerTitle" dir="auto"></h1>
+      <img class="reader-hero" id="readerHero" alt="" referrerpolicy="no-referrer" hidden />
+      <div class="prose" id="readerContent" dir="auto"></div>
+      <div class="reader-end" id="readerEnd"></div>
+    </article>
+  </div>
+</section>
+
+<!-- Manage -->
 <div class="backdrop" id="manage" role="dialog" aria-modal="true" aria-labelledby="manageTitle">
   <div class="modal">
     <header>
-      <h2 id="manageTitle">What you follow</h2>
-      <button id="manageClose" title="Close" aria-label="Close">×</button>
+      <h2 id="manageTitle">Manage</h2>
+      <button id="manageClose" class="x" title="Close" aria-label="Close">×</button>
     </header>
-    <div class="scroll" id="manageList"></div>
-    <footer>
-      <strong>Unfollow</strong> stops checking that feed. Posts you already have are kept.
-      <strong>Re-read</strong> puts a source's posts back to unread and re-queues them.
-    </footer>
+    <nav class="tabs" role="tablist">
+      <button class="active" data-tab="sources" role="tab">Sources</button>
+      <button data-tab="rules" role="tab">Filters</button>
+      <button data-tab="io" role="tab">Import / export</button>
+    </nav>
+
+    <div class="tab" data-pane="sources">
+      <div class="scroll" id="manageList"></div>
+      <footer>
+        <strong>Unfollow</strong> stops checking that feed. Posts you already have are kept.
+        <strong>Re-read</strong> puts a source's posts back to unread and re-queues them.
+      </footer>
+    </div>
+
+    <div class="tab" data-pane="rules" hidden>
+      <form class="ruleform" id="ruleForm">
+        <select id="ruleAction" aria-label="Rule type">
+          <option value="mute">Mute</option>
+          <option value="require">Only show posts with</option>
+        </select>
+        <input id="rulePattern" type="text" placeholder="word or phrase" required maxlength="200"
+               aria-label="Word or phrase" />
+        <select id="ruleSource" aria-label="Where the rule applies"></select>
+        <button type="submit" class="primary">Add</button>
+      </form>
+      <div class="scroll" id="ruleList"></div>
+      <footer>
+        <strong>Mute</strong> drops posts that mention a word or phrase.
+        <strong>Only show posts with</strong> keeps just the posts of one source that mention it —
+        good for taming a busy tag. Matching is on whole words in the title, author and excerpt.
+        Adding a rule also clears matching posts from your unread list.
+      </footer>
+    </div>
+
+    <div class="tab" data-pane="io" hidden>
+      <div class="io">
+        <section>
+          <h4>Export</h4>
+          <p>Everything you follow, as OPML — the format every feed reader understands.</p>
+          <a class="btn" href="/api/opml" download="posdater.opml">Download OPML</a>
+        </section>
+        <section>
+          <h4>Import</h4>
+          <p>Follow every feed in an OPML file from Feedly, Inoreader, NetNewsWire… Feeds are
+             fetched on the next check; their current posts are marked as seen unless you tick below.</p>
+          <label class="check"><input type="checkbox" id="opmlBackfill" /> Keep their existing posts unread</label>
+          <label class="btn file">Choose OPML file…<input type="file" id="opmlFile" accept=".opml,.xml,text/xml,text/x-opml" /></label>
+          <p class="muted" id="opmlResult"></p>
+        </section>
+      </div>
+    </div>
   </div>
 </div>
 
-<div id="toast"></div>
+<!-- Keyboard help -->
+<div class="backdrop" id="help" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
+  <div class="modal small">
+    <header>
+      <h2 id="helpTitle">Keyboard shortcuts</h2>
+      <button class="x" id="helpClose" title="Close" aria-label="Close">×</button>
+    </header>
+    <dl class="keys">
+      <dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>Next / previous post</dd>
+      <dt><kbd>o</kbd> <kbd>Enter</kbd></dt><dd>Open in the reader</dd>
+      <dt><kbd>v</kbd></dt><dd>Open the original in a new tab</dd>
+      <dt><kbd>m</kbd></dt><dd>Toggle read / unread</dd>
+      <dt><kbd>s</kbd></dt><dd>Save for later</dd>
+      <dt><kbd>x</kbd></dt><dd>Remove post</dd>
+      <dt><kbd>d</kbd></dt><dd>Surprise me — random unread post</dd>
+      <dt><kbd>r</kbd></dt><dd>Check feeds</dd>
+      <dt><kbd>/</kbd></dt><dd>Search</dd>
+      <dt><kbd>1</kbd>–<kbd>4</kbd></dt><dd>Unread · All · Saved · Removed</dd>
+      <dt><kbd>Esc</kbd></dt><dd>Close / clear</dd>
+    </dl>
+  </div>
+</div>
 
-<script>
-"use strict";
-const $ = (id) => document.getElementById(id);
-const state = { q: "", scope: "unread", source: "", posts: [], polling: null };
-
-/* ---------- helpers ---------- */
-function toast(text, isError, action) {
-  const el = $("toast");
-  el.replaceChildren(document.createTextNode(text));
-  if (action) {
-    const b = document.createElement("button");
-    b.textContent = action.label;
-    b.addEventListener("click", () => { el.className = ""; action.run(); }, { once: true });
-    el.append(b);
-  }
-  el.className = "show" + (isError ? " err" : "");
-  clearTimeout(el._t);
-  // Leave an Undo on screen long enough to actually reach it.
-  el._t = setTimeout(() => (el.className = ""), action ? 6500 : 3200);
-}
-
-async function api(url, options = {}) {
-  const res = await fetch(url, { headers: { "Content-Type": "application/json" }, ...options });
-  let body = {};
-  try { body = await res.json(); } catch { /* no body */ }
-  if (!res.ok) throw new Error(body.detail || `HTTP ${res.status}`);
-  return body;
-}
-
-/* Highlight matches without ever building HTML from post data. */
-function highlight(text, query) {
-  const frag = document.createDocumentFragment();
-  const terms = query.trim().split(/\s+/).filter(Boolean).map(t => t.toLowerCase());
-  if (!terms.length) { frag.append(text); return frag; }
-  let rest = text;
-  outer: while (rest) {
-    let best = null;
-    for (const t of terms) {
-      const i = rest.toLowerCase().indexOf(t);
-      if (i !== -1 && (!best || i < best.i)) best = { i, len: t.length };
-    }
-    if (!best) break outer;
-    if (best.i) frag.append(rest.slice(0, best.i));
-    const m = document.createElement("mark");
-    m.textContent = rest.slice(best.i, best.i + best.len);
-    frag.append(m);
-    rest = rest.slice(best.i + best.len);
-  }
-  if (rest) frag.append(rest);
-  return frag;
-}
-
-/* ---------- rendering ---------- */
-function postNode(post, fresh) {
-  const el = document.createElement("article");
-  el.className = "post" + (fresh ? " fresh" : "") + (post.read ? " done" : "");
-  el.dataset.guid = post.guid;
-
-  const body = document.createElement("div");
-  body.className = "body";
-
-  const a = document.createElement("a");
-  a.className = "title";
-  a.href = post.url;
-  a.target = "_blank";
-  a.rel = "noopener noreferrer";
-  a.append(highlight(post.title, state.q));
-  body.append(a);
-
-  const meta = document.createElement("div");
-  meta.className = "meta";
-  if (post.author) { const s = document.createElement("span"); s.append(highlight(post.author, state.q)); meta.append(s); }
-  if (post.published) { const s = document.createElement("span"); s.textContent = post.published.slice(0, 10); meta.append(s); }
-  if (post.source_value) {
-    const c = document.createElement("span");
-    c.className = "chip";
-    c.append(highlight(post.source_value, state.q));
-    meta.append(c);
-  }
-  body.append(meta);
-
-  const acts = document.createElement("div");
-  acts.className = "post-acts";
-  if (state.scope === "hidden") {
-    const restore = document.createElement("button");
-    restore.className = "ghost js-unhide";
-    restore.textContent = "↩ Restore";
-    restore.title = "Put this post back in your list";
-    acts.append(restore);
-  } else {
-    const btn = document.createElement("button");
-    btn.className = "ghost js-read";
-    btn.textContent = post.read ? "read" : "✓ read";
-    btn.disabled = !!post.read;
-    btn.title = "Mark read";
-
-    const hide = document.createElement("button");
-    hide.className = "ghost js-hide";
-    hide.textContent = "✕";
-    hide.title = "Remove this post. It will not come back when feeds are refreshed.";
-    hide.setAttribute("aria-label", "Remove post");
-    acts.append(btn, hide);
-  }
-
-  el.append(body, acts);
-  return el;
-}
-
-function renderList(posts, freshGuids = new Set()) {
-  const list = $("list");
-  list.replaceChildren();
-  if (!posts.length) {
-    const box = document.createElement("div");
-    box.className = "empty";
-    box.innerHTML = state.q
-      ? "No posts match <strong></strong>."
-      : "Nothing here. Hit <strong>Check feeds</strong> to look for new posts.";
-    if (state.q) box.querySelector("strong").textContent = state.q;
-    list.append(box);
-    return;
-  }
-  const frag = document.createDocumentFragment();
-  posts.forEach(p => frag.append(postNode(p, freshGuids.has(p.guid))));
-  list.append(frag);
-}
-
-function showSkeletons(n = 4) {
-  const list = $("list");
-  list.replaceChildren();
-  for (let i = 0; i < n; i++) {
-    const s = document.createElement("div");
-    s.className = "skeleton";
-    s.innerHTML = '<div style="width:72%"></div><div style="width:38%;height:9px"></div>';
-    list.append(s);
-  }
-}
-
-/* ---------- data ---------- */
-let loadToken = 0;
-async function load({ skeleton = false, freshGuids = new Set() } = {}) {
-  const token = ++loadToken;
-  if (skeleton) showSkeletons();
-  const params = new URLSearchParams({
-    q: state.q,
-    unread_only: state.scope === "unread" ? "true" : "false",
-    hidden: state.scope === "hidden" ? "true" : "false",
-    limit: "300",
-  });
-  if (state.source) params.set("source_id", state.source);
-  try {
-    const { posts } = await api(`/api/posts?${params}`);
-    if (token !== loadToken) return;            // a newer request already won
-    state.posts = posts;
-    renderList(posts, freshGuids);
-  } catch (err) {
-    if (token === loadToken) toast(err.message, true);
-  }
-}
-
-async function refreshSidebar() {
-  try {
-    const [{ sources }, stats] = await Promise.all([api("/api/sources"), api("/api/stats")]);
-    $("unreadBadge").textContent = `${stats.unread} unread`;
-    if ($("hiddenCount")) $("hiddenCount").textContent = stats.hidden || 0;
-    $("allCount").textContent = stats.unread;
-    const byId = new Map(sources.map(s => [String(s.id), s.unread]));
-    document.querySelectorAll("#filters button[data-source]").forEach(b => {
-      const id = b.dataset.source;
-      if (!id) return;
-      const n = byId.get(id);
-      // Only the count text is rewritten, so the row keeps its refresh button.
-      if (n === undefined) b.parentElement.remove();
-      else b.querySelector(".n").textContent = n;
-    });
-  } catch { /* sidebar is cosmetic */ }
-}
-
-/* ---------- refresh with live progress ---------- */
-function setProgress({ running, done, total, current, elapsed }) {
-  $("progress").classList.toggle("on", !!running);
-  const fill = $("fill");
-  if (total > 0) {
-    fill.classList.remove("indet");
-    fill.style.width = `${Math.round((done / total) * 100)}%`;
-    $("progressCount").textContent = `${done}/${total} · ${elapsed}s`;
-  } else {
-    fill.classList.add("indet");
-    $("progressCount").textContent = `${elapsed}s`;
-  }
-  $("progressWho").textContent = current || "Starting…";
-}
-
-async function startRefresh() {
-  const btn = $("refresh");
-  btn.disabled = true;
-  $("refreshLabel").textContent = "Checking…";
-  $("refreshIcon").textContent = "⟳";
-  try {
-    const first = await api("/api/refresh", { method: "POST" });
-    if (!first.started) toast("A refresh is already running — watching it.");
-    setProgress({ ...first, running: true });
-    poll();
-  } catch (err) {
-    toast(err.message, true);
-    endRefresh();
-  }
-}
-
-function poll() {
-  clearInterval(state.polling);
-  const shown = new Set(state.posts.map(p => p.guid));
-  state.polling = setInterval(async () => {
-    let s;
-    try { s = await api("/api/refresh/status"); }
-    catch { return; }
-    setProgress(s);
-
-    // Show posts the moment their feed lands, rather than after the whole pass.
-    const incoming = (s.new_posts || []).filter(p => !shown.has(p.guid));
-    if (incoming.length) {
-      incoming.forEach(p => shown.add(p.guid));
-      const arriving = incoming.filter(matchesCurrentView);
-      if (arriving.length) {
-        state.posts = [...arriving, ...state.posts];
-        renderList(state.posts, new Set(arriving.map(p => p.guid)));
-      }
-      $("unreadBadge").textContent = `${shown.size ? s.new : 0} new · checking…`;
-    }
-
-    if (!s.running) {
-      clearInterval(state.polling);
-      await Promise.all([load(), refreshSidebar()]);
-      const errs = s.errors.length ? ` · ${s.errors.length} feed error(s)` : "";
-      toast(s.new ? `${s.new} new post(s)${errs}` : `Nothing new${errs}`, false);
-      endRefresh();
-    }
-  }, 450);
-}
-
-/* Would a freshly arrived post belong in what the user is currently looking at? */
-function matchesCurrentView(post) {
-  if (state.source && String(post.source_id) !== String(state.source)) return false;
-  if (!state.q.trim()) return true;
-  const haystack = `${post.title} ${post.author || ""}`.toLowerCase();
-  return state.q.toLowerCase().split(/\s+/).filter(Boolean).every(t => haystack.includes(t));
-}
-
-function endRefresh() {
-  $("refresh").disabled = false;
-  $("refreshLabel").textContent = "Check feeds";
-  $("refreshIcon").textContent = "↻";
-  setTimeout(() => $("progress").classList.remove("on"), 700);
-}
-
-/* ---------- events ---------- */
-let searchTimer;
-$("q").addEventListener("input", (e) => {
-  state.q = e.target.value;
-  $("qClear").style.display = state.q ? "block" : "none";
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => load(), 180);
-});
-$("qClear").addEventListener("click", () => {
-  state.q = ""; $("q").value = ""; $("qClear").style.display = "none"; $("q").focus(); load();
-});
-document.addEventListener("keydown", (e) => {
-  if (e.key === "/" && document.activeElement !== $("q")) { e.preventDefault(); $("q").focus(); }
-  if (e.key === "Escape" && document.activeElement === $("q")) $("qClear").click();
-  if (e.key === "r" && !e.metaKey && !e.ctrlKey && document.activeElement !== $("q")) $("refresh").click();
-});
-
-document.querySelectorAll(".seg button").forEach(b => b.addEventListener("click", () => {
-  document.querySelectorAll(".seg button").forEach(x => x.classList.remove("active"));
-  b.classList.add("active");
-  state.scope = b.dataset.scope;
-  load({ skeleton: true });
-}));
-
-/* ---------- refresh one source ---------- */
-async function refreshOneSource(id, button) {
-  if (button.disabled) return;
-  button.disabled = true;
-  button.classList.remove("failed");
-  button.classList.add("spinning");
-  try {
-    const r = await api(`/api/sources/${encodeURIComponent(id)}/refresh`, { method: "POST" });
-    if (r.error) {
-      button.classList.add("failed");
-      button.title = r.error;
-      toast(`${r.display}: ${r.error}`, true);
-    } else {
-      toast(r.new ? `${r.new} new from ${r.display}` : `Nothing new from ${r.display}`);
-    }
-    const before = new Set(state.posts.map(p => p.guid));
-    await Promise.all([load(), refreshSidebar()]);
-    if (r.new) {
-      const fresh = new Set(state.posts.filter(p => !before.has(p.guid)).map(p => p.guid));
-      if (fresh.size) renderList(state.posts, fresh);
-    }
-  } catch (err) {
-    button.classList.add("failed");
-    toast(err.message, true);
-  } finally {
-    button.classList.remove("spinning");
-    button.disabled = false;
-  }
-}
-
-$("filters").addEventListener("click", (e) => {
-  const one = e.target.closest("button[data-refresh]");
-  if (one) {
-    e.stopPropagation();          // check the source; do not also switch the filter
-    refreshOneSource(one.dataset.refresh, one);
-    return;
-  }
-  const b = e.target.closest("button[data-source]");
-  if (!b) return;
-  document.querySelectorAll("#filters button").forEach(x => x.classList.remove("active"));
-  b.classList.add("active");
-  state.source = b.dataset.source;
-  load({ skeleton: true });
-});
-
-$("refresh").addEventListener("click", startRefresh);
-
-$("readAll").addEventListener("click", async () => {
-  try {
-    const { marked } = await api("/api/read-all", { method: "POST" });
-    toast(`${marked} post(s) marked read`);
-    await Promise.all([load(), refreshSidebar()]);
-  } catch (err) { toast(err.message, true); }
-});
-
-function slideOut(card) {
-  card.classList.add("leaving");
-  setTimeout(() => {
-    card.remove();
-    if (!$("list").querySelector(".post")) renderList([]);
-  }, 220);
-}
-
-$("list").addEventListener("click", async (e) => {
-  const hide = e.target.closest(".js-hide");
-  const restore = e.target.closest(".js-unhide");
-  if (!hide && !restore) return;
-  const card = e.target.closest(".post");
-  const guid = card.dataset.guid;
-  (hide || restore).disabled = true;
-  try {
-    if (hide) {
-      await api("/api/hide", { method: "POST", body: JSON.stringify({ guids: [guid] }) });
-      state.posts = state.posts.filter(p => p.guid !== guid);
-      slideOut(card);
-      toast("Post removed", false, {
-        label: "Undo",
-        run: async () => {
-          try {
-            await api("/api/unhide", { method: "POST", body: JSON.stringify({ guids: [guid] }) });
-            await Promise.all([load(), refreshSidebar()]);
-            toast("Restored");
-          } catch (err) { toast(err.message, true); }
-        },
-      });
-    } else {
-      await api("/api/unhide", { method: "POST", body: JSON.stringify({ guids: [guid] }) });
-      state.posts = state.posts.filter(p => p.guid !== guid);
-      slideOut(card);
-      toast("Restored to your unread list");
-    }
-    refreshSidebar();
-  } catch (err) {
-    (hide || restore).disabled = false;
-    toast(err.message, true);
-  }
-});
-
-$("list").addEventListener("click", async (e) => {
-  const btn = e.target.closest(".js-read");
-  if (!btn) return;
-  const card = btn.closest(".post");
-  try {
-    await api("/api/read", { method: "POST", body: JSON.stringify({ guids: [card.dataset.guid] }) });
-    card.classList.add("done");
-    btn.disabled = true;
-    btn.textContent = "read";
-    refreshSidebar();
-  } catch (err) { toast(err.message, true); }
-});
-
-$("addForm").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const value = $("value").value.trim();
-  if (!value) return;
-  const btn = e.target.querySelector("button");
-  btn.disabled = true; btn.textContent = "Reading feed…";
-  try {
-    const r = await api("/api/sources", {
-      method: "POST",
-      body: JSON.stringify({ kind: $("kind").value, value, backfill: $("backfill").checked }),
-    });
-    toast(r.pending ? `Following ${r.display} — ${r.pending} post(s) unread`
-                    : `Following ${r.display} — ${r.seeded} marked as seen`);
-    $("value").value = "";
-    setTimeout(() => location.reload(), 700);
-  } catch (err) {
-    toast(err.message, true);
-  } finally {
-    btn.disabled = false; btn.textContent = "Follow";
-  }
-});
-
-/* ---------- manage what you follow ---------- */
-const KIND_TITLES = {
-  medium_user: "Medium accounts",
-  medium_tag: "Medium tags",
-  medium_publication: "Medium publications",
-  youtube: "YouTube channels",
-  rss: "Feeds",
-};
-
-function sourceRow(src) {
-  const row = document.createElement("div");
-  row.className = "srow";
-  row.dataset.id = src.id;
-
-  const name = document.createElement("span");
-  name.className = "name";
-  name.textContent = src.value;
-  name.title = src.value;
-
-  const nums = document.createElement("span");
-  nums.className = "nums";
-  nums.textContent = `${src.unread}/${src.total}`;
-  nums.title = `${src.unread} unread of ${src.total} stored`
-             + (src.last_checked ? ` · last checked ${src.last_checked.slice(0, 16).replace("T", " ")}` : "");
-
-  const acts = document.createElement("div");
-  acts.className = "acts";
-
-  const check = document.createElement("button");
-  check.textContent = "↻ Check";
-  check.title = "Fetch just this source now";
-  check.addEventListener("click", async () => {
-    check.disabled = true;
-    check.textContent = "Checking…";
-    try {
-      const r = await api(`/api/sources/${src.id}/refresh`, { method: "POST" });
-      toast(r.error ? `${r.display}: ${r.error}`
-                    : (r.new ? `${r.new} new from ${r.display}`
-                             : `Nothing new from ${r.display}`), !!r.error);
-      if (r.new) nums.textContent = `${src.unread + r.new}/${src.total + r.new}`;
-      await Promise.all([load(), refreshSidebar()]);
-    } catch (err) { toast(err.message, true); }
-    finally { check.disabled = false; check.textContent = "↻ Check"; }
-  });
-
-  const reread = document.createElement("button");
-  reread.textContent = "↺ Re-read";
-  reread.title = "Mark this source's posts unread again";
-  reread.addEventListener("click", async () => {
-    reread.disabled = true;
-    try {
-      const { restored } = await api(`/api/sources/${src.id}/backfill`, { method: "POST" });
-      toast(`${restored} post(s) from ${src.value} are unread again`);
-      nums.textContent = `${restored}/${src.total}`;
-      await Promise.all([load(), refreshSidebar()]);
-    } catch (err) { toast(err.message, true); }
-    finally { reread.disabled = false; }
-  });
-
-  /* Two-step, so a stray click cannot unfollow something. */
-  const remove = document.createElement("button");
-  remove.textContent = "Unfollow";
-  let armed = false;
-  remove.addEventListener("click", async () => {
-    if (!armed) {
-      armed = true;
-      row.classList.add("confirming");
-      remove.classList.add("danger");
-      remove.textContent = "Really?";
-      setTimeout(() => {
-        if (!armed) return;
-        armed = false;
-        row.classList.remove("confirming");
-        remove.classList.remove("danger");
-        remove.textContent = "Unfollow";
-      }, 4000);
-      return;
-    }
-    remove.disabled = true;
-    try {
-      await api(`/api/sources/${src.id}`, { method: "DELETE" });
-      row.classList.add("gone");
-      row.querySelector(".acts").replaceChildren();
-      nums.textContent = "unfollowed";
-      toast(`Unfollowed ${src.value}`);
-      if (String(state.source) === String(src.id)) {
-        state.source = "";
-        document.querySelector('#filters button[data-source=""]')?.classList.add("active");
-      }
-      await Promise.all([load(), refreshSidebar()]);
-    } catch (err) {
-      toast(err.message, true);
-      remove.disabled = false;
-    }
-  });
-
-  acts.append(check, reread, remove);
-  row.append(name, nums, acts);
-  return row;
-}
-
-async function renderManage() {
-  const box = $("manageList");
-  box.replaceChildren();
-  let sources;
-  try { ({ sources } = await api("/api/sources")); }
-  catch (err) { toast(err.message, true); return; }
-
-  if (!sources.length) {
-    const e = document.createElement("div");
-    e.className = "empty";
-    e.textContent = "You are not following anything yet.";
-    box.append(e);
-    return;
-  }
-  const groups = new Map();
-  sources.forEach(s => {
-    if (!groups.has(s.kind)) groups.set(s.kind, []);
-    groups.get(s.kind).push(s);
-  });
-  for (const [kind, items] of groups) {
-    const h = document.createElement("div");
-    h.className = "grp";
-    h.textContent = `${KIND_TITLES[kind] || kind} · ${items.length}`;
-    box.append(h);
-    items.sort((a, b) => a.value.localeCompare(b.value)).forEach(s => box.append(sourceRow(s)));
-  }
-}
-
-function openManage() {
-  $("manage").classList.add("on");
-  renderManage();
-}
-function closeManage() {
-  $("manage").classList.remove("on");
-  // The sidebar filter list is server-rendered, so pick up removals.
-  if ($("manageList").querySelector(".gone")) location.reload();
-}
-$("manageBtn").addEventListener("click", openManage);
-$("manageClose").addEventListener("click", closeManage);
-$("manage").addEventListener("click", (e) => { if (e.target === $("manage")) closeManage(); });
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && $("manage").classList.contains("on")) closeManage();
-});
-
-/* If a refresh is already running (another tab, or the page was reloaded), join it. */
-(async () => {
-  await load();
-  try {
-    const s = await api("/api/refresh/status");
-    if (s.running) { $("refresh").disabled = true; $("refreshLabel").textContent = "Checking…";
-                     setProgress(s); poll(); }
-  } catch { /* ignore */ }
-})();
-</script>
+<div id="toast" role="status"></div>
 </body>
 </html>

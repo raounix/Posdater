@@ -159,7 +159,7 @@ def cmd_run(store: Store, args) -> int:
         report = service.run_once(store, notifier, limit=args.limit,
                                   batch=getattr(args, "batch", None),
                                   on_progress=bar, on_new=bar.on_new, on_send=sending,
-                                  max_age_days=cutoff)
+                                  max_age_days=cutoff, digest=getattr(args, "digest", None))
     except AlreadyRunning as exc:
         bar.finish()
         print(f"{exc}", file=sys.stderr)
@@ -261,6 +261,92 @@ def cmd_skip_backlog(store: Store, args) -> int:
     return 0
 
 
+def cmd_star(store: Store, args) -> int:
+    """Save posts for later, unsave them, or list what is saved."""
+    if args.list or not args.refs:
+        posts = store.search("", starred=True, limit=args.limit)
+        if not posts:
+            print("Nothing saved. Save one with:  main.py star URL")
+            return 0
+        for post in posts:
+            print(f"\n  ★ {post['title']}")
+            print(f"    {post['url']}")
+        print(f"\n{len(posts)} saved.")
+        return 0
+    count = store.set_starred(args.refs, starred=not args.undo)
+    print(f"{'Unsaved' if args.undo else 'Saved'} {count} post(s).")
+    return 0 if count else 1
+
+
+def cmd_rule(store: Store, args) -> int:
+    """Mute words everywhere, or require them for one busy source."""
+    if args.rule_cmd == "list" or args.rule_cmd is None:
+        rules = store.rules()
+        if not rules:
+            print("No rules. Examples:\n"
+                  "  main.py rule mute crypto\n"
+                  "  main.py rule require 'machine learning' --source 12 transformer")
+            return 0
+        for r in rules:
+            scope = f"{r['source_kind']}/{r['source_value']}" if r["source_id"] else "everywhere"
+            print(f"  {r['id']:>3}  {r['action']:<8} {r['pattern']!r:<30} {scope}")
+        return 0
+    if args.rule_cmd == "remove":
+        ok = store.remove_rule(args.id)
+        print("Removed." if ok else "No such rule.")
+        return 0 if ok else 1
+
+    source_id = None
+    if args.source:
+        source_id = _resolve_source_id(store, args.source)
+        if source_id is None:
+            print(f"Not following {args.source!r}. `main.py list` shows ids.", file=sys.stderr)
+            return 1
+    try:
+        rule_id = store.add_rule(args.rule_cmd, args.pattern, source_id)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    swept = service.apply_rules_to_unread(store)
+    verb = "Muting" if args.rule_cmd == "mute" else "Requiring"
+    print(f"{verb} {args.pattern!r} (rule {rule_id}). {swept} unread post(s) filtered out.")
+    return 0
+
+
+def _resolve_source_id(store: Store, ref: str) -> int | None:
+    if ref.isdigit():
+        return int(ref) if store.source_by_id(int(ref)) else None
+    for source in store.sources(active_only=False):
+        if ref.lower() in (source.value.lower(), f"{source.kind}:{source.value}".lower()):
+            return source.id
+    return None
+
+
+def cmd_opml(store: Store, args) -> int:
+    if args.opml_cmd == "export":
+        text = service.export_opml(store)
+        if args.file in (None, "-"):
+            sys.stdout.write(text)
+        else:
+            with open(args.file, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            print(f"Wrote {len(store.sources())} source(s) to {args.file}")
+        return 0
+    try:
+        with open(args.file, "rb") as fh:
+            report = service.import_opml(store, fh.read(), backfill=args.backfill)
+    except (OSError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    for name in report.added:
+        print(f"  + {name}")
+    for url, err in report.invalid:
+        print(f"  ! {url}: {err}", file=sys.stderr)
+    print(f"\n{len(report.added)} added, {len(report.existing)} already followed, "
+          f"{len(report.invalid)} skipped. They are fetched on the next `fetch`/`run`.")
+    return 0
+
+
 def cmd_prune(store: Store, args) -> int:
     print(f"Removed {store.prune(keep_days=args.days)} old post(s).")
     return 0
@@ -347,6 +433,7 @@ MENU = [
     ("Follow a Medium account", lambda s: _quick_add(s, MEDIUM_USER, "@handle")),
     ("Follow a Medium tag", lambda s: _quick_add(s, MEDIUM_TAG, "tag name")),
     ("Follow something else (YouTube, blog)", lambda s: _interactive_add(s)),
+    ("Show saved posts", lambda s: cmd_star(s, argparse.Namespace(list=True, refs=[], limit=50, undo=False))),
     ("Mark everything read", lambda s: cmd_read(s, argparse.Namespace(all=True, guid=[]))),
     ("Import old JSON files", lambda s: cmd_migrate(s, argparse.Namespace(backfill=False))),
     ("Check configuration", lambda s: cmd_check(s, argparse.Namespace())),
@@ -386,7 +473,7 @@ def _interactive_add(store: Store) -> int:
         return 1
     hint = {
         MEDIUM_USER: "@handle", MEDIUM_TAG: "tag name", MEDIUM_PUB: "publication slug",
-        YOUTUBE: "UC... channel id or channel URL", RSS: "site or feed URL",
+        YOUTUBE: "channel URL, @handle or UC... id", RSS: "site or feed URL",
     }[kind]
     value = input(f"Value ({hint}): ").strip()
     backfill = _ask_backfill()
@@ -471,6 +558,11 @@ def build_parser() -> argparse.ArgumentParser:
                      help="check only the N least-recently-checked sources")
     run.add_argument("--max-age-days", type=int, metavar="N", default=None,
                      help="never send posts older than N days; skip them instead")
+    mode = run.add_mutually_exclusive_group()
+    mode.add_argument("--digest", dest="digest", action="store_true", default=None,
+                      help="send the queue as a few list messages, not one per post")
+    mode.add_argument("--each", dest="digest", action="store_false",
+                      help="one message per post (overrides POSDATER_DELIVERY_MODE)")
     run.set_defaults(func=cmd_run)
 
     hide = sub.add_parser(
@@ -509,6 +601,41 @@ def build_parser() -> argparse.ArgumentParser:
     back.add_argument("kind", nargs="?", choices=list(KIND_LABELS), metavar="KIND")
     back.add_argument("value", nargs="?")
     back.set_defaults(func=cmd_backfill)
+
+    star = sub.add_parser("star", help="save posts for later (no args: list saved)")
+    star.add_argument("refs", nargs="*", metavar="URL")
+    star.add_argument("--undo", action="store_true", help="unsave instead")
+    star.add_argument("--list", action="store_true")
+    star.add_argument("--limit", type=int, default=100)
+    star.set_defaults(func=cmd_star)
+
+    rule = sub.add_parser(
+        "rule", help="mute or require keywords",
+        description="mute: drop posts mentioning a word or phrase (everywhere, or "
+                    "for one --source). require: for one source, keep only posts "
+                    "that mention at least one required phrase. Matching is "
+                    "case-insensitive on whole words, over title, author and excerpt.")
+    rule_sub = rule.add_subparsers(dest="rule_cmd")
+    for action in ("mute", "require"):
+        r = rule_sub.add_parser(action)
+        r.add_argument("pattern")
+        r.add_argument("--source", metavar="ID|VALUE",
+                       help="source id from `list`, or its value (e.g. python, @name)"
+                            + (" -- required" if action == "require" else ""))
+    rule_sub.add_parser("list")
+    rm = rule_sub.add_parser("remove")
+    rm.add_argument("id", type=int)
+    rule.set_defaults(func=cmd_rule)
+
+    opml = sub.add_parser("opml", help="import or export subscriptions as OPML")
+    opml_sub = opml.add_subparsers(dest="opml_cmd", required=True)
+    exp = opml_sub.add_parser("export")
+    exp.add_argument("file", nargs="?", help="output path (default: stdout)")
+    imp = opml_sub.add_parser("import")
+    imp.add_argument("file")
+    imp.add_argument("--backfill", action="store_true", default=None,
+                     help="treat the imported feeds' current posts as unread")
+    opml.set_defaults(func=cmd_opml)
 
     prune = sub.add_parser("prune", help="delete old delivered+read posts")
     prune.add_argument("--days", type=int, default=180)

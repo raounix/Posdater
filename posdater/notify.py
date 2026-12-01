@@ -39,8 +39,14 @@ class AmbiguousDelivery(DeliveryError):
     """
 
 
+# Telegram rejects messages over 4096 characters. Stay well clear, since the
+# limit is measured after entity parsing and HTML tags are not free either.
+DIGEST_MAX_CHARS = 3500
+EXCERPT_CHARS = 220
+
+
 def format_post(post: Post, source_label: str | None = None) -> str:
-    """Render a post as Telegram HTML: a titled link, plus author and origin."""
+    """Render a post as Telegram HTML: a titled link, author and origin, excerpt."""
     parts = [f'<a href="{html.escape(post.url, quote=True)}">{html.escape(post.title)}</a>']
     meta = []
     if post.author:
@@ -49,7 +55,45 @@ def format_post(post: Post, source_label: str | None = None) -> str:
         meta.append(html.escape(source_label))
     if meta:
         parts.append(" · ".join(meta))
+    summary = (post.summary or "").strip()
+    if summary:
+        if len(summary) > EXCERPT_CHARS:
+            summary = summary[:EXCERPT_CHARS].rsplit(" ", 1)[0] + "…"
+        parts.append(f"\n<i>{html.escape(summary)}</i>")
     return "\n".join(parts)
+
+
+def format_digest(posts: list[Post], labels: dict) -> list[tuple[str, list[Post]]]:
+    """Group posts by source into as few messages as fit Telegram's limit.
+
+    Returns ``[(html_text, posts_in_that_message), ...]`` so the caller can mark
+    exactly the posts of each message delivered once that message is accepted.
+    """
+    groups: dict[str, list[Post]] = {}
+    for post in posts:
+        groups.setdefault(labels.get(post.source_id) or "Other", []).append(post)
+
+    count = len(posts)
+    messages: list[tuple[str, list[Post]]] = []
+    lines = [f"📰 <b>{count} new post{'s' if count != 1 else ''}</b>"]
+    included: list[Post] = []
+    heading_for = None  # the source whose heading the current message last printed
+
+    for label, items in groups.items():
+        for post in items:
+            title = post.title if len(post.title) <= 160 else post.title[:157] + "…"
+            line = f'• <a href="{html.escape(post.url, quote=True)}">{html.escape(title)}</a>'
+            block = [line] if heading_for == label else ["", f"<b>{html.escape(label)}</b>", line]
+            if included and len("\n".join(lines + block)) > DIGEST_MAX_CHARS:
+                messages.append(("\n".join(lines).strip(), included))
+                lines, included = [], []
+                block = [f"<b>{html.escape(label)}</b>", line]
+            lines.extend(block)
+            included.append(post)
+            heading_for = label
+    if included:
+        messages.append(("\n".join(lines).strip(), included))
+    return messages
 
 
 class TelegramNotifier:
@@ -80,14 +124,14 @@ class TelegramNotifier:
         """Verify the token. Returns the bot username."""
         return self._call("getMe", {}).get("username", "?")
 
-    def send(self, text: str, reply_markup: dict | None = None) -> None:
+    def send(self, text: str, reply_markup: dict | None = None, preview: bool = True) -> None:
         """Send one message, retrying on rate limits and transient failures."""
         delay = 2.0
         payload = {
             "chat_id": self._chat_id,
             "text": text,
             "parse_mode": "HTML",
-            "disable_web_page_preview": False,
+            "disable_web_page_preview": not preview,
         }
         if reply_markup:
             payload["reply_markup"] = reply_markup
@@ -129,6 +173,7 @@ class TelegramNotifier:
             # Telegram and the post still showing as unread in the web UI.
             markup = {"inline_keyboard": [[
                 {"text": "✓ Mark read", "callback_data": f"r:{post.row_id}"},
+                {"text": "★ Save", "callback_data": f"s:{post.row_id}"},
             ]]}
         self.send(format_post(post, source_label), reply_markup=markup)
 
@@ -163,12 +208,26 @@ class TelegramNotifier:
         except TelegramAPIError as exc:
             log.warning("answerCallbackQuery failed: %s", exc)
 
-    def strike_message(self, chat_id, message_id: int) -> None:
-        """Drop the button and grey the message, so the chat shows what is done."""
+    def strike_message(self, chat_id, message_id: int, label: str = "✓ read") -> None:
+        """Replace the buttons with a done marker, so the chat shows what is handled."""
         try:
             self._call("editMessageReplyMarkup", {
                 "chat_id": chat_id, "message_id": message_id,
-                "reply_markup": {"inline_keyboard": [[{"text": "✓ read", "callback_data": "noop"}]]},
+                "reply_markup": {"inline_keyboard": [[{"text": label, "callback_data": "noop"}]]},
+            })
+        except TelegramAPIError as exc:
+            log.debug("editMessageReplyMarkup failed: %s", exc)
+
+
+    def mark_saved(self, chat_id, message_id: int, row_id: int) -> None:
+        """Swap the Save button for a saved marker, keeping Mark read."""
+        try:
+            self._call("editMessageReplyMarkup", {
+                "chat_id": chat_id, "message_id": message_id,
+                "reply_markup": {"inline_keyboard": [[
+                    {"text": "✓ Mark read", "callback_data": f"r:{row_id}"},
+                    {"text": "★ saved", "callback_data": "noop"},
+                ]]},
             })
         except TelegramAPIError as exc:
             log.debug("editMessageReplyMarkup failed: %s", exc)
@@ -193,6 +252,11 @@ class ConsoleNotifier:
     def send_post(self, post: Post, source_label: str | None = None) -> None:
         origin = f"  [{source_label}]" if source_label else ""
         print(f"  • {post.title}\n    {post.url}{origin}")
+
+    def send(self, text: str, reply_markup: dict | None = None, preview: bool = True) -> None:
+        import re
+        plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+        print("\n".join("  " + line for line in plain.splitlines()))
 
     def check(self) -> str:
         return "console"
