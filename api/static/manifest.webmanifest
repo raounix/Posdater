@@ -17,6 +17,7 @@
     { "src": "/static/icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
   ],
   "shortcuts": [
+    { "name": "Today's reading", "short_name": "Today", "url": "/?scope=today", "icons": [{ "src": "/static/icons/icon-192.png", "sizes": "192x192" }] },
     { "name": "Unread", "url": "/?scope=unread", "icons": [{ "src": "/static/icons/icon-192.png", "sizes": "192x192" }] },
     { "name": "Saved for later", "short_name": "Saved", "url": "/?scope=starred", "icons": [{ "src": "/static/icons/icon-192.png", "sizes": "192x192" }] },
     { "name": "Surprise me", "url": "/?random=1", "icons": [{ "src": "/static/icons/icon-192.png", "sizes": "192x192" }] }

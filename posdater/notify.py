@@ -233,6 +233,17 @@ class TelegramNotifier:
             log.debug("editMessageReplyMarkup failed: %s", exc)
 
 
+    def set_keyboard(self, chat_id, message_id: int, reply_markup: dict | None) -> None:
+        """Redraw a message's buttons (the daily plan's ✓ row)."""
+        try:
+            self._call("editMessageReplyMarkup", {
+                "chat_id": chat_id, "message_id": message_id,
+                "reply_markup": reply_markup or {"inline_keyboard": []},
+            })
+        except TelegramAPIError as exc:
+            log.debug("editMessageReplyMarkup failed: %s", exc)
+
+
 class TelegramAPIError(RuntimeError):
     def __init__(self, description: str, retry_after: int | None, status: int) -> None:
         super().__init__(description)

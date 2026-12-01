@@ -9,10 +9,11 @@
 
 const $ = (id) => document.getElementById(id);
 const state = {
-  q: "", scope: "unread", source: "", posts: [], polling: null,
-  selected: -1, reader: null, sources: [], lastUnread: null, stats: null,
+  q: "", scope: "today", source: "", posts: [], polling: null,
+  selected: -1, reader: null, sources: [], lastUnread: null, stats: null, plan: null,
 };
-const SCOPES = ["unread", "all", "starred", "hidden"];
+const SCOPES = ["today", "unread", "all", "starred", "hidden"];
+const planView = () => state.scope === "today" && !state.q.trim() && !state.source;
 
 /* ---------- theme ---------- */
 const THEMES = ["auto", "light", "dark"];
@@ -136,6 +137,10 @@ function postNode(p, fresh) {
   });
   card.dataset.guid = p.guid;
   card.dataset.id = p.id;
+  if (planView()) {
+    const n = state.posts.indexOf(p) + 1;
+    card.append(el("span", { class: "num", text: p.read ? "✓" : String(n || "") }));
+  }
 
   const title = el("a", { class: "title", href: p.url, target: "_blank",
                           rel: "noopener noreferrer", dir: "auto" });
@@ -165,6 +170,10 @@ function postNode(p, fresh) {
   if (state.scope === "hidden") {
     acts.append(el("button", { class: "ghost js-unhide", text: "↩ Restore", title: "Put this post back in your list" }));
   } else {
+    if (planView() && !p.read) {
+      acts.append(el("button", { class: "ghost js-swap", text: "⇄",
+                                 title: "Swap for another post", "aria-label": "Swap for another post" }));
+    }
     acts.append(
       el("button", { class: "ghost js-star" + (p.starred ? " on" : ""), text: p.starred ? "★" : "☆",
                      title: p.starred ? "Unsave (s)" : "Save for later (s)", "aria-label": "Save for later" }),
@@ -184,6 +193,7 @@ function renderList(posts, freshGuids = new Set()) {
   if (!posts.length) {
     const box = el("div", { class: "empty" });
     if (state.q) box.append("No posts match ", el("strong", { text: state.q }), ".");
+    else if (planView()) box.append("Nothing unread to plan from. Hit ", el("strong", { text: "Check feeds" }), " and the plan fills itself.");
     else if (state.scope === "starred") box.append("Nothing saved. Press ", el("strong", { text: "☆" }), " on a post to keep it here.");
     else if (state.scope === "hidden") box.append("Nothing removed.");
     else box.append("All caught up. Hit ", el("strong", { text: "Check feeds" }), " to look for new posts.");
@@ -220,7 +230,12 @@ let loadToken = 0;
 async function load({ skeleton = false, freshGuids = new Set(), keepSelection = false } = {}) {
   const token = ++loadToken;
   if (skeleton) showSkeletons();
-  const params = new URLSearchParams({ q: state.q, scope: state.scope, limit: "300" });
+  if (planView()) return loadPlan(token, { keepSelection, freshGuids });
+  $("planHead").hidden = true;
+  $("notesBox").hidden = true;
+  // Searching or filtering by source from Today looks through everything unread.
+  const scope = state.scope === "today" ? "unread" : state.scope;
+  const params = new URLSearchParams({ q: state.q, scope, limit: "300" });
   if (state.source) params.set("source_id", state.source);
   try {
     const { posts } = await api(`/api/posts?${params}`);
@@ -232,6 +247,98 @@ async function load({ skeleton = false, freshGuids = new Set(), keepSelection = 
   } catch (err) {
     if (token === loadToken) toast(err.message, true);
   }
+}
+
+/* ---------- daily plan ---------- */
+async function loadPlan(token, { keepSelection = false, freshGuids = new Set() } = {}) {
+  try {
+    const [plan, { notes }] = await Promise.all([api("/api/plan"), api("/api/notes?days=7")]);
+    if (token !== loadToken) return;
+    state.plan = plan;
+    state.posts = plan.items;
+    if (!keepSelection) state.selected = -1;
+    renderPlanHead(plan);
+    renderList(plan.items, freshGuids);
+    renderNotes(notes);
+    $("newPill").hidden = true;
+  } catch (err) {
+    if (token === loadToken) toast(err.message, true);
+  }
+}
+
+async function refreshPlanHead() {
+  if (!planView()) return;
+  try {
+    const before = state.plan;
+    const plan = await api("/api/plan");
+    state.plan = plan;
+    renderPlanHead(plan);
+    if (plan.complete && before && !before.complete) toast("🎉 Done for today. Anything more is a bonus.");
+  } catch { /* cosmetic */ }
+}
+
+function renderPlanHead(plan) {
+  const head = $("planHead");
+  head.hidden = false;
+  head.classList.toggle("complete", plan.complete);
+  head.replaceChildren();
+  const title = el("h2", {}, `${plan.weekday}`);
+  if (plan.topic) title.append(" · ", el("span", { class: "topic", text: plan.topic }));
+  const acts = el("div", { class: "acts" });
+  const again = el("button", { text: "↻ Pick again", title: "Choose different posts (ones you read today stay)" });
+  again.addEventListener("click", async () => {
+    again.disabled = true;
+    try { await post("/api/plan/rebuild"); await load({ skeleton: true }); toast("New picks for today"); }
+    catch (err) { toast(err.message, true); again.disabled = false; }
+  });
+  const settings = el("button", { text: "⚙ Plan", title: "Topics, schedule, posts per day" });
+  settings.addEventListener("click", () => openManage("plan"));
+  acts.append(again, settings);
+  const row = el("div", { class: "row" }, title);
+  if (plan.streak) row.append(el("span", { class: "streak", text: `🔥 ${plan.streak} day${plan.streak === 1 ? "" : "s"}`,
+                                           title: "Days in a row you finished your plan" }));
+  row.append(acts);
+  head.append(row);
+
+  if (!plan.total) {
+    head.append(el("p", { class: "sub", text: "No plan today — there is nothing unread to pick from." }));
+    return;
+  }
+  const sub = plan.complete
+    ? "🎉 Done for today. Anything more is a bonus."
+    : `${plan.done} of ${plan.total} read · about ${plan.minutes_left} min left`;
+  const bar = el("i");
+  bar.style.width = `${Math.round((plan.done / plan.total) * 100)}%`;
+  head.append(el("p", { class: "sub", text: sub }), el("div", { class: "bar" }, bar));
+  if (!plan.topic && !(state.sources || []).some((s) => s.topic)) {
+    const tip = el("p", { class: "tip" }, "Tip: give your sources topics and a weekday schedule to read one subject a day. ");
+    const link = el("button", { text: "Set it up →" });
+    link.addEventListener("click", () => openManage("plan"));
+    tip.append(link);
+    head.append(tip);
+  }
+}
+
+function renderNotes(notes) {
+  const box = $("notesBox");
+  const list = $("notesList");
+  list.replaceChildren();
+  box.hidden = !notes.length;
+  for (const n of notes) {
+    const link = el("a", { href: `#post-${n.id}`, text: n.title, dir: "auto" });
+    list.append(el("div", { class: "note-item" }, link, el("p", { text: n.note, dir: "auto" })));
+  }
+}
+
+async function swapPost(p) {
+  try {
+    const plan = await post("/api/plan/replace", { guid: p.guid });
+    state.plan = plan;
+    const fresh = plan.items.find((i) => !state.posts.some((x) => x.guid === i.guid));
+    state.posts = plan.items;
+    renderList(plan.items, new Set(fresh ? [fresh.guid] : []));
+    renderPlanHead(plan);
+  } catch (err) { toast(err.message, true); }
 }
 
 function updateCounts(stats) {
@@ -316,6 +423,7 @@ async function setRead(p, read) {
     replaceCard(p);
     if (state.reader && state.reader.guid === p.guid) paintReaderButtons(p);
     refreshSidebar();
+    refreshPlanHead();
   } catch (err) { toast(err.message, true); }
 }
 
@@ -409,6 +517,8 @@ async function openReader(id, { fromList = true } = {}) {
   $("readerHero").hidden = true;
   $("readerEnd").replaceChildren();
   $("readerScroll").scrollTop = 0;
+  $("readerNote").value = "";
+  $("noteState").textContent = "";
 
   let p;
   try { p = await api(`/api/posts/${encodeURIComponent(id)}`); }
@@ -416,6 +526,7 @@ async function openReader(id, { fromList = true } = {}) {
   if (token !== readerToken) return;
   state.reader = p;
   history.replaceState(null, "", `#post-${p.id}`);
+  $("readerNote").value = p.note || "";
 
   $("readerTitle").textContent = p.title;
   $("readerOpen").href = p.url;
@@ -473,12 +584,31 @@ function nextPost(step) {
   return state.posts[i + step] || null;
 }
 function stepReader(step) {
+  saveNote();
   const n = nextPost(step);
   if (n) openReader(n.id);
   else toast(step > 0 ? "That was the last one" : "That was the first one");
 }
 
+async function saveNote() {
+  const p = state.reader;
+  if (!p) return;
+  const text = $("readerNote").value.trim();
+  if (text === (p.note || "")) return;
+  try {
+    await api(`/api/posts/${p.id}/note`, { method: "PUT", body: JSON.stringify({ note: text }) });
+    p.note = text;
+    $("noteState").textContent = text ? "Saved ✓" : "Removed";
+    if (planView()) api("/api/notes?days=7").then(({ notes }) => renderNotes(notes)).catch(() => {});
+  } catch (err) { toast(`Note not saved: ${err.message}`, true); }
+}
+$("readerNote").addEventListener("blur", saveNote);
+$("readerNote").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); saveNote(); $("readerNote").blur(); }
+});
+
 function closeReader() {
+  saveNote();
   readerToken++;
   state.reader = null;
   $("reader").hidden = true;
@@ -531,7 +661,7 @@ async function startRefresh() {
 }
 
 function matchesCurrentView(p) {
-  if (state.scope === "starred" || state.scope === "hidden") return false;
+  if (state.scope === "starred" || state.scope === "hidden" || planView()) return false;
   if (state.source && String(p.source_id) !== String(state.source)) return false;
   if (!state.q.trim()) return true;
   const haystack = `${p.title} ${p.author || ""} ${p.summary || ""}`.toLowerCase();
@@ -672,6 +802,7 @@ $("list").addEventListener("click", (e) => {
   const p = findPost(card.dataset.guid);
   if (!p) return;
   state.selected = state.posts.indexOf(p);
+  if (e.target.closest(".js-swap")) return swapPost(p);
   if (e.target.closest(".js-star")) return toggleStar(p);
   if (e.target.closest(".js-read")) return setRead(p, !p.read);
   if (e.target.closest(".js-hide")) return hidePost(p);
@@ -767,7 +898,7 @@ document.addEventListener("keydown", (e) => {
     case "x": if (state.scope !== "hidden") hidePost(p); break;
     case "d": surprise(); break;
     case "r": startRefresh(); break;
-    case "1": case "2": case "3": case "4":
+    case "1": case "2": case "3": case "4": case "5":
       if (!inReader) setScope(SCOPES[Number(e.key) - 1]);
       break;
     default: return;
@@ -974,11 +1105,88 @@ $("opmlFile").addEventListener("change", async (e) => {
   finally { e.target.value = ""; }
 });
 
+/* ---------- plan settings ---------- */
+// Week laid out from Saturday, Iran's first workday; values are Python's
+// weekday numbers (0 = Monday).
+const WEEK_ORDER = [5, 6, 0, 1, 2, 3, 4];
+
+async function renderPlanSettings() {
+  let settings, sources;
+  try {
+    [settings, { sources }] = await Promise.all([api("/api/plan/settings"), api("/api/sources")]);
+  } catch (err) { toast(err.message, true); return; }
+  $("planSize").value = settings.size;
+  $("planMax").value = settings.max_minutes;
+  $("planExpire").value = settings.expire_days;
+  fillTopicList(settings.topics);
+
+  const week = $("planWeek");
+  week.replaceChildren();
+  const todayIdx = (new Date().getDay() + 6) % 7;  // JS Sunday=0 -> Python Monday=0
+  for (const d of WEEK_ORDER) {
+    const select = el("select", { "aria-label": `${settings.weekdays[d]} topic` });
+    select.dataset.day = d;
+    select.append(el("option", { value: "", text: "Anything" }));
+    for (const t of settings.topics) select.append(el("option", { value: t, text: t }));
+    const current = settings.schedule[String(d)];
+    if (current && !settings.topics.includes(current)) select.append(el("option", { value: current, text: `${current} (no sources)` }));
+    select.value = current || "";
+    week.append(el("label", { class: d === todayIdx ? "today" : "" }, settings.weekdays[d] + (d === todayIdx ? " · today" : ""), select));
+  }
+
+  const box = $("topicSources");
+  box.replaceChildren();
+  for (const s of [...sources].sort((a, b) => (a.topic || "~").localeCompare(b.topic || "~") || a.value.localeCompare(b.value))) {
+    const input = el("input", { class: "topic", type: "text", list: "topicList", maxlength: "40",
+                                placeholder: "topic", value: s.topic || "", "aria-label": `Topic for ${s.value}` });
+    input.addEventListener("change", async () => {
+      try {
+        const { topics } = await api(`/api/sources/${s.id}/topic`, { method: "PUT", body: JSON.stringify({ topic: input.value }) });
+        s.topic = input.value.trim().toLowerCase() || null;
+        input.value = s.topic || "";
+        fillTopicList(topics);
+        refreshWeekOptions(topics);
+        toast(s.topic ? `${prettySource(s.kind, s.value)} → ${s.topic}` : `Topic cleared for ${prettySource(s.kind, s.value)}`);
+      } catch (err) { toast(err.message, true); }
+    });
+    box.append(el("div", { class: "srow" },
+      el("span", { class: "name", text: prettySource(s.kind, s.value), title: s.value }),
+      el("span", { class: "nums", text: KIND_TITLES[s.kind] || s.kind }), input));
+  }
+}
+
+function fillTopicList(topics) {
+  $("topicList").replaceChildren(...topics.map((t) => el("option", { value: t })));
+}
+function refreshWeekOptions(topics) {
+  document.querySelectorAll("#planWeek select").forEach((sel) => {
+    const keep = sel.value;
+    sel.replaceChildren(el("option", { value: "", text: "Anything" }), ...topics.map((t) => el("option", { value: t, text: t })));
+    sel.value = topics.includes(keep) ? keep : "";
+  });
+}
+
+$("planForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const schedule = {};
+  document.querySelectorAll("#planWeek select").forEach((s) => { schedule[s.dataset.day] = s.value || null; });
+  try {
+    const r = await api("/api/plan/settings", { method: "PUT", body: JSON.stringify({
+      size: Number($("planSize").value), max_minutes: Number($("planMax").value),
+      expire_days: Number($("planExpire").value), schedule,
+    }) });
+    toast("Plan saved. Use ↻ Pick again to apply it to today." + (r.expired ? ` ${r.expired} old unread post(s) let go.` : ""));
+    refreshSidebar();
+    if (planView()) load({ keepSelection: true });
+  } catch (err) { toast(err.message, true); }
+});
+
 function showTab(name) {
   document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
   document.querySelectorAll(".tab").forEach((t) => (t.hidden = t.dataset.pane !== name));
   if (name === "sources") renderManageSources();
   if (name === "rules") { fillRuleSources(); renderRules(); }
+  if (name === "plan") renderPlanSettings();
 }
 document.querySelectorAll(".tabs button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
 function openManage(tab = "sources") { openDialog("manage"); showTab(tab); }

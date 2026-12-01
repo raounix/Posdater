@@ -26,7 +26,7 @@ def handle_callback(store: Store, notifier: TelegramNotifier, query: dict) -> st
     callback_id = query.get("id", "")
 
     action = data[:2]
-    if action not in ("r:", "s:"):
+    if action not in ("r:", "s:", "p:"):
         notifier.answer_callback(callback_id)
         return None
 
@@ -36,6 +36,8 @@ def handle_callback(store: Store, notifier: TelegramNotifier, query: dict) -> st
         notifier.answer_callback(callback_id, "Unrecognised button.")
         return None
 
+    if action == "p:":
+        return _plan_tap(store, notifier, query, row_id)
     if action == "s:":
         title = store.star_by_row(row_id)
         done, marker = "Saved for later", "★ saved"
@@ -56,6 +58,31 @@ def handle_callback(store: Store, notifier: TelegramNotifier, query: dict) -> st
             notifier.mark_saved(chat, message["message_id"], row_id)
         else:
             notifier.strike_message(chat, message["message_id"])
+    return title
+
+
+def _plan_tap(store: Store, notifier, query: dict, row_id: int) -> str | None:
+    """A ✓ under the daily-plan message: mark read, redraw that message's row."""
+    from datetime import date
+    from . import plan
+
+    callback_id = query.get("id", "")
+    title = store.mark_read_by_row(row_id)
+    if title is None:
+        notifier.answer_callback(callback_id, "That post is no longer in the database.")
+        return None
+    day = store.plan_day_for_row(row_id)
+    status = plan.status(store, date.fromisoformat(day)) if day else None
+    if status and status["complete"]:
+        notifier.answer_callback(callback_id, "All done for today 🎉")
+    elif status:
+        notifier.answer_callback(callback_id, f"{status['done']} of {status['total']} read")
+    else:
+        notifier.answer_callback(callback_id, "Marked read")
+    message = query.get("message") or {}
+    chat = (message.get("chat") or {}).get("id")
+    if status and chat and message.get("message_id"):
+        notifier.set_keyboard(chat, message["message_id"], plan.keyboard(status))
     return title
 
 

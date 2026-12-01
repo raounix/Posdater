@@ -1,0 +1,9 @@
+[Unit]
+Description=Remind about the rest of today's reading plan
+
+[Timer]
+OnCalendar=Sat..Thu 15:30
+# A missed reminder is not worth sending late, so no Persistent=.
+
+[Install]
+WantedBy=timers.target

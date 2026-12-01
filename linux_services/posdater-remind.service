@@ -1,0 +1,18 @@
+# Afternoon nudge: sends only if part of today's plan is still unread.
+# Installed together with posdater-plan; see posdater-plan.service.
+
+[Unit]
+Description=Posdater - remind about what is left of today's plan
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=dev
+WorkingDirectory=/home/dev/Posdater
+ExecStart=/usr/bin/python3 /home/dev/Posdater/main.py plan --remind
+ReadWritePaths=/home/dev/Posdater/db
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only

@@ -84,7 +84,8 @@
   <main>
     <div class="toolbar">
       <div class="seg" role="tablist">
-        <button class="active" data-scope="unread" role="tab">Unread</button>
+        <button class="active" data-scope="today" role="tab" title="Today's reading plan">📚 Today</button>
+        <button data-scope="unread" role="tab">Unread</button>
         <button data-scope="all" role="tab">All</button>
         <button data-scope="starred" role="tab" title="Saved for later">
           ★ Saved<span class="count" id="starredCount"></span>
@@ -97,7 +98,12 @@
       <button id="readAll">Mark all read</button>
     </div>
     <button class="newpill" id="newPill" hidden></button>
+    <section class="plan-head" id="planHead" hidden></section>
     <div id="list" aria-live="polite"></div>
+    <section class="notes" id="notesBox" hidden>
+      <h3>Your notes this week</h3>
+      <div id="notesList"></div>
+    </section>
   </main>
 </div>
 
@@ -119,6 +125,12 @@
       <h1 id="readerTitle" dir="auto"></h1>
       <img class="reader-hero" id="readerHero" alt="" referrerpolicy="no-referrer" hidden />
       <div class="prose" id="readerContent" dir="auto"></div>
+      <div class="note-box">
+        <label for="readerNote">What did you take from it?</label>
+        <textarea id="readerNote" rows="2" maxlength="2000" dir="auto"
+                  placeholder="One sentence is enough. Saved as you leave the post."></textarea>
+        <span class="muted" id="noteState"></span>
+      </div>
       <div class="reader-end" id="readerEnd"></div>
     </article>
   </div>
@@ -133,6 +145,7 @@
     </header>
     <nav class="tabs" role="tablist">
       <button class="active" data-tab="sources" role="tab">Sources</button>
+      <button data-tab="plan" role="tab">Daily plan</button>
       <button data-tab="rules" role="tab">Filters</button>
       <button data-tab="io" role="tab">Import / export</button>
     </nav>
@@ -142,6 +155,29 @@
       <footer>
         <strong>Unfollow</strong> stops checking that feed. Posts you already have are kept.
         <strong>Re-read</strong> puts a source's posts back to unread and re-queues them.
+      </footer>
+    </div>
+
+    <div class="tab" data-pane="plan" hidden>
+      <form class="plan-form" id="planForm">
+        <div class="plan-grid">
+          <label>Posts per day <input type="number" id="planSize" min="1" max="10" required /></label>
+          <label>Prefer posts up to <span><input type="number" id="planMax" min="3" max="120" required /> min</span></label>
+          <label>Let unread go after <span><input type="number" id="planExpire" min="0" max="365" required /> days</span>
+            <small>0 = never. Saved posts are always kept.</small></label>
+        </div>
+        <h4>Topic of the day</h4>
+        <div class="week" id="planWeek"></div>
+        <button type="submit" class="primary">Save plan settings</button>
+      </form>
+      <h4 class="topics-head">Topics of your sources</h4>
+      <datalist id="topicList"></datalist>
+      <div class="scroll" id="topicSources"></div>
+      <footer>
+        Give sources a topic (<em>security</em>, <em>javascript</em>…), then pick one topic per
+        weekday: each day's plan comes from that topic, and fills up from everything else if
+        it runs dry. Saved posts go first. The plan is also sent to Telegram by the
+        <code>posdater-plan</code> timer.
       </footer>
     </div>
 
@@ -202,7 +238,7 @@
       <dt><kbd>d</kbd></dt><dd>Surprise me — random unread post</dd>
       <dt><kbd>r</kbd></dt><dd>Check feeds</dd>
       <dt><kbd>/</kbd></dt><dd>Search</dd>
-      <dt><kbd>1</kbd>–<kbd>4</kbd></dt><dd>Unread · All · Saved · Removed</dd>
+      <dt><kbd>1</kbd>–<kbd>5</kbd></dt><dd>Today · Unread · All · Saved · Removed</dd>
       <dt><kbd>Esc</kbd></dt><dd>Close / clear</dd>
     </dl>
   </div>

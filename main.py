@@ -11,7 +11,7 @@ import argparse
 import logging
 import sys
 
-from posdater import config, listener, migrate, service
+from posdater import config, listener, migrate, plan, service
 from posdater.config import ConfigError
 from posdater.feeds import FeedError
 from posdater.lock import AlreadyRunning
@@ -347,6 +347,66 @@ def cmd_opml(store: Store, args) -> int:
     return 0
 
 
+def cmd_plan(store: Store, args) -> int:
+    """Today's reading plan: show it, rebuild it, or send it to Telegram."""
+    from datetime import date
+
+    try:
+        day = date.fromisoformat(args.date) if args.date else None
+    except ValueError:
+        print("Dates look like 2026-12-01.", file=sys.stderr)
+        return 2
+    status = plan.build(store, day, rebuild=args.rebuild)
+
+    if args.done:
+        picked = [status["items"][n - 1] for n in args.done if 1 <= n <= len(status["items"])]
+        if len(picked) != len(args.done):
+            print(f"The plan has {len(status['items'])} post(s); number them from 1.", file=sys.stderr)
+            return 2
+        store.mark_read([i["guid"] for i in picked])
+        status = plan.status(store, day)
+
+    if args.send or args.remind:
+        text = (plan.morning_message(status) if args.send else plan.reminder_message(status))
+        if not status["items"]:
+            print("Nothing unread to plan.")
+            return 0
+        if text is None:
+            print(f"All {status['total']} done today -- no reminder needed.")
+            return 0
+        try:
+            notifier = ConsoleNotifier() if args.dry_run else TelegramNotifier()
+            notifier.send(text, reply_markup=plan.keyboard(status), preview=False)
+        except ConfigError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        except Exception as exc:  # noqa: BLE001 - DeliveryError and friends: report, exit non-zero
+            print(f"Could not send: {exc}", file=sys.stderr)
+            return 1
+        if not args.dry_run:
+            print("Sent.")
+        return 0
+
+    if not status["items"]:
+        print("Nothing unread to plan. Run `main.py fetch` first.")
+        return 0
+    topic = f" -- {status['topic']}" if status["topic"] else ""
+    print(f"\n{status['weekday']} {status['day']}{topic}: "
+          f"{status['done']}/{status['total']} read, about {status['minutes_left']} min left"
+          + (f", {status['streak']}-day streak" if status["streak"] else ""))
+    for n, item in enumerate(status["items"], 1):
+        tick = "x" if item["read"] else " "
+        mins = f"{item['minutes']} min" if item["minutes"] else "short"
+        print(f"\n  [{tick}] {n}. {item['title']}")
+        print(f"        {item['url']}")
+        print(f"        {mins} · {item['source_value'] or ''}")
+    if status["complete"]:
+        print("\nAll done for today. Anything more is a bonus.")
+    else:
+        print("\nTick one off with:  main.py plan --done 1   (or just read it in the app)")
+    return 0
+
+
 def cmd_prune(store: Store, args) -> int:
     print(f"Removed {store.prune(keep_days=args.days)} old post(s).")
     return 0
@@ -426,6 +486,8 @@ def cmd_check(store: Store, args) -> int:
 # ------------------------------------------------------------------ interactive
 
 MENU = [
+    ("Today's reading plan", lambda s: cmd_plan(s, argparse.Namespace(
+        date=None, rebuild=False, send=False, remind=False, dry_run=False))),
     ("Show unread posts", lambda s: cmd_unread(s, argparse.Namespace(limit=50))),
     ("Fetch new posts now", lambda s: cmd_fetch(s, argparse.Namespace())),
     ("Send pending posts to Telegram", lambda s: cmd_run(s, argparse.Namespace(dry_run=False, limit=50))),
@@ -636,6 +698,24 @@ def build_parser() -> argparse.ArgumentParser:
     imp.add_argument("--backfill", action="store_true", default=None,
                      help="treat the imported feeds' current posts as unread")
     opml.set_defaults(func=cmd_opml)
+
+    pl = sub.add_parser(
+        "plan", help="today's reading plan (a few posts picked for you)",
+        description="Picks a few unread posts for the day -- saved ones first, "
+                    "then ones that fit a short break -- from that weekday's topic. "
+                    "Topics, schedule and size are set in the web app under "
+                    "Manage > Daily plan. --send and --remind are meant for timers.")
+    pl.add_argument("--date", metavar="YYYY-MM-DD", help="another day (default: today)")
+    pl.add_argument("--rebuild", action="store_true",
+                    help="pick again; posts already read today are kept")
+    when = pl.add_mutually_exclusive_group()
+    when.add_argument("--send", action="store_true", help="send the plan to Telegram")
+    when.add_argument("--remind", action="store_true",
+                      help="send a reminder to Telegram if anything is left")
+    pl.add_argument("--dry-run", action="store_true", help="print instead of sending")
+    pl.add_argument("--done", type=int, nargs="+", metavar="N",
+                    help="mark plan item(s) N read, numbered as listed")
+    pl.set_defaults(func=cmd_plan)
 
     prune = sub.add_parser("prune", help="delete old delivered+read posts")
     prune.add_argument("--days", type=int, default=180)

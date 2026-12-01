@@ -32,6 +32,7 @@ python3 main.py read --all
 python3 main.py run --dry-run                    # what would go to Telegram
 python3 main.py doctor                           # what is broken, what is queued
 python3 main.py hide URL                         # remove a post for good
+python3 main.py plan                             # today's reading plan (see below)
 python3 main.py star URL                         # save for later; `star` alone lists them
 python3 main.py rule mute crypto                 # filter out noise (see Filters)
 python3 main.py opml export subs.opml            # move to/from other feed readers
@@ -74,6 +75,50 @@ Source kinds: `medium_user`, `medium_tag`, `medium_publication`, `youtube`,
 `rss`. For YouTube, a channel URL in any form works — `youtube.com/@name`,
 `/c/name`, `/user/name`, `/channel/UC…` or a bare `UC…` id. Handle URLs are
 looked up once, at follow time, to find the channel id the feed needs.
+
+### Daily reading plan
+
+A long unread list turns every free ten minutes into deciding what to read.
+The plan decides in advance: each day gets a few posts (three by default), and
+finishing those — not emptying the unread list — is the day's goal.
+
+* **Topics.** Give sources a topic (*security*, *javascript*…) and give each
+  weekday one, in the web app under *Manage → Daily plan*. That day's plan
+  comes from that topic, and fills up from everything else if it runs dry.
+* **Picking.** Saved posts first, then posts that fit a break (up to 20
+  minutes by default), then the newest — one per source while there is a
+  choice. Posts an earlier plan this week offered and you skipped are not
+  offered again straight away.
+* **Done means read**, however it happens: the reader, the ✓ under the
+  Telegram message, or `plan --done`. The **🔥 streak** counts days in a row
+  you finished; a day without a plan does not break it.
+* **Notes.** The reader asks *What did you take from it?* — one sentence. This
+  week's notes are listed under the Today view, for a weekly look back.
+* **Let old unread go.** Optionally, unread posts older than N days are dropped
+  from the list (saved posts and today's plan never are), so the count stops
+  being a debt.
+
+```bash
+python3 main.py plan                 # show today's plan
+python3 main.py plan --done 2        # tick off the second one
+python3 main.py plan --rebuild       # pick again (what you read today stays)
+python3 main.py plan --send          # send it to Telegram
+python3 main.py plan --remind        # send what is left, if anything
+```
+
+In the web app it is the **📚 Today** tab, the one it opens on: progress bar,
+time left, ⇄ to swap a post for another, ↻ *Pick again*.
+
+**Morning message and afternoon nudge.** Two timers send the plan to Telegram
+at 09:00 and, only if something is still unread, a reminder at 15:30 —
+Saturday to Thursday; edit `OnCalendar=` for your week. The ✓ buttons under
+the message need `posdater-listen` running.
+
+```bash
+sudo cp linux_services/posdater-{plan,remind}.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now posdater-plan.timer posdater-remind.timer
+```
 
 ### Saved for later
 
@@ -236,13 +281,14 @@ uvicorn api.main:app --host 127.0.0.1 --port 8000
   whole posts; Medium *tag* feeds carry only a teaser, so the reader shows that
   with a link to the original. Right-to-left text (Persian, Arabic) is laid out
   right-to-left automatically.
+- **📚 Today** — the daily plan (see above). The app opens on it.
 - **Cards** show the excerpt and a thumbnail, when the feed has them.
 - **🎲 Surprise me** (`d`) opens a random unread post.
 - **Saved**, **Filters** and **Import / export** — see above.
 - **Reading chart**: posts you read per day, last two weeks.
 - **Light / dark / auto** theme (◐).
 - **Keyboard**: `j` `k` move, `o`/`Enter` read, `v` open original, `m` read/unread,
-  `s` save, `x` remove, `d` surprise, `r` check feeds, `/` search, `1`–`4` switch
+  `s` save, `x` remove, `d` surprise, `r` check feeds, `/` search, `1`–`5` switch
   tabs, `?` lists them all.
 
 The page itself does no network I/O — it reads SQLite, so it loads instantly no
@@ -261,7 +307,7 @@ the page shows). It then runs in its own window with its own icon, and:
 - shows the **unread count on its icon** (where the OS supports app badges);
 - can **notify** you when a check finds new posts while it is in the
   background (🔔 in the sidebar asks for permission);
-- has jump-list **shortcuts**: Unread, Saved, Surprise me;
+- has jump-list **shortcuts**: Today, Unread, Saved, Surprise me;
 - on Android, appears in the **share sheet**: share a blog, Medium profile or
   YouTube channel to Posdater and the Follow box opens pre-filled.
 

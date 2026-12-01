@@ -38,7 +38,7 @@ from pydantic import BaseModel, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from posdater import config, service  # noqa: E402
+from posdater import config, plan, service  # noqa: E402
 from posdater.feeds import FeedError  # noqa: E402
 from posdater.htmlclean import reading_minutes, safe_url, sanitize  # noqa: E402
 from posdater.jobs import RefreshJob  # noqa: E402
@@ -100,6 +100,25 @@ class RuleIn(BaseModel):
     action: str = Field(..., pattern="^(mute|require)$")
     pattern: str = Field(..., min_length=1, max_length=200)
     source_id: int | None = None
+
+
+class PlanSettingsIn(BaseModel):
+    size: int | None = Field(None, ge=1, le=10)
+    max_minutes: int | None = Field(None, ge=3, le=120)
+    expire_days: int | None = Field(None, ge=0, le=365)
+    schedule: dict[str, str | None] | None = None
+
+
+class TopicIn(BaseModel):
+    topic: str | None = Field(None, max_length=40)
+
+
+class NoteIn(BaseModel):
+    note: str = Field("", max_length=2000)
+
+
+class GuidIn(BaseModel):
+    guid: str = Field(..., min_length=1, max_length=2048)
 
 
 class OpmlIn(BaseModel):
@@ -355,3 +374,62 @@ def opml_import(payload: OpmlIn):
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {"added": report.added, "existing": len(report.existing),
             "invalid": [f"{u}: {e}" for u, e in report.invalid]}
+
+
+# ----------------------------------------------------------------- daily plan
+
+
+@app.get("/api/plan")
+def get_plan():
+    """Today's plan, picked on first request of the day."""
+    return plan.build(store)
+
+
+@app.post("/api/plan/rebuild")
+def rebuild_plan():
+    return plan.build(store, rebuild=True)
+
+
+@app.post("/api/plan/replace")
+def replace_in_plan(payload: GuidIn):
+    try:
+        return plan.replace(store, payload.guid)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/api/plan/settings")
+def get_plan_settings():
+    settings = plan.load_settings(store)
+    return {**settings.__dict__, "topics": store.topics(), "weekdays": plan.WEEKDAYS}
+
+
+@app.put("/api/plan/settings")
+def put_plan_settings(payload: PlanSettingsIn):
+    try:
+        settings = plan.save_settings(store, payload.size, payload.max_minutes,
+                                      payload.expire_days, payload.schedule)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    expired = store.expire_unread(settings.expire_days) if settings.expire_days else 0
+    return {**settings.__dict__, "topics": store.topics(), "weekdays": plan.WEEKDAYS,
+            "expired": expired}
+
+
+@app.put("/api/sources/{source_id}/topic")
+def set_topic(source_id: int, payload: TopicIn):
+    if not store.set_source_topic(source_id, payload.topic):
+        raise HTTPException(status_code=404, detail="No such source.")
+    return {"topics": store.topics()}
+
+
+@app.put("/api/posts/{post_id}/note")
+def set_note(post_id: int, payload: NoteIn):
+    if not store.set_note(post_id, payload.note):
+        raise HTTPException(status_code=404, detail="No such post.")
+    return {"saved": True}
+
+
+@app.get("/api/notes")
+def notes(days: int = Query(7, ge=1, le=365)):
+    return {"notes": store.notes(days)}

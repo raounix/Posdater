@@ -1,0 +1,11 @@
+[Unit]
+Description=Send today's reading plan in the morning
+
+[Timer]
+# Workdays only by default; Iran's weekend is Friday. Adjust to yours,
+# e.g. "Mon..Fri 09:00".
+OnCalendar=Sat..Thu 09:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

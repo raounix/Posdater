@@ -277,6 +277,51 @@ mark { background:var(--accent-soft); color:var(--accent); border-radius:3px; pa
                 border:1px solid currentColor; background:none; color:inherit;
                 font-size:.82rem; font-weight:600; }
 
+/* ---------- daily plan ---------- */
+.plan-head { background:var(--panel); border:1px solid var(--line); border-radius:var(--radius);
+             padding:14px 16px; margin-bottom:12px; }
+.plan-head .row { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.plan-head h2 { margin:0; font-size:1.08rem; }
+.plan-head .topic { color:var(--accent); text-transform:capitalize; }
+.plan-head .streak { font-weight:600; color:var(--star); font-size:.9rem; }
+.plan-head .sub { color:var(--muted); font-size:.86rem; margin:6px 0 10px; }
+.plan-head .bar { height:7px; background:var(--line); border-radius:999px; overflow:hidden; }
+.plan-head .bar i { display:block; height:100%; background:var(--ok); border-radius:999px; transition:width .35s ease; }
+.plan-head .acts { display:flex; gap:6px; margin-left:auto; }
+.plan-head .acts button { padding:5px 10px; font-size:.82rem; }
+.plan-head.complete { border-color:color-mix(in srgb, var(--ok) 55%, var(--line)); }
+.plan-head .tip { margin-top:10px; font-size:.84rem; color:var(--muted); }
+.plan-head .tip button { padding:0; border:none; background:none; color:var(--accent); font-size:inherit; }
+.post .num { flex:0 0 auto; width:26px; height:26px; border-radius:50%; display:grid; place-items:center;
+             background:var(--accent-soft); color:var(--accent); font-weight:700; font-size:.85rem; }
+.post.done .num { background:color-mix(in srgb, var(--ok) 18%, transparent); color:var(--ok); }
+.notes { margin-top:22px; }
+.notes h3 { font-size:.72rem; text-transform:uppercase; letter-spacing:.08em; color:var(--faint); margin:0 0 8px; }
+.note-item { background:var(--panel); border:1px solid var(--line); border-radius:var(--radius);
+             padding:10px 14px; margin-bottom:7px; }
+.note-item a { font-weight:600; font-size:.88rem; text-decoration:none; color:var(--muted); }
+.note-item a:hover { color:var(--accent); }
+.note-item p { margin:3px 0 0; }
+.note-box { margin-top:30px; }
+.note-box label { display:block; font-weight:600; font-size:.9rem; margin-bottom:6px; }
+.note-box textarea { width:100%; font:inherit; padding:9px 11px; border:1px solid var(--line);
+                     border-radius:8px; background:var(--bg); color:var(--fg); resize:vertical; }
+.note-box textarea:focus { outline:2px solid var(--accent); outline-offset:-1px; border-color:transparent; }
+.note-box span { font-size:.8rem; }
+.plan-form { padding:14px 18px 6px; }
+.plan-form h4, .topics-head { margin:16px 0 8px; font-size:.9rem; }
+.topics-head { padding:0 18px; }
+.plan-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:12px; }
+.plan-grid label { display:flex; flex-direction:column; gap:5px; font-size:.86rem; color:var(--muted); }
+.plan-grid small { font-size:.76rem; color:var(--faint); }
+.plan-form input, .plan-form select, .srow input { font:inherit; font-size:.9rem; padding:6px 8px;
+  border:1px solid var(--line); border-radius:7px; background:var(--bg); color:var(--fg); }
+.plan-form input[type=number] { width:80px; }
+.week { display:grid; grid-template-columns:repeat(auto-fill, minmax(140px, 1fr)); gap:8px; margin-bottom:14px; }
+.week label { display:flex; flex-direction:column; gap:4px; font-size:.8rem; color:var(--muted); }
+.week label.today { color:var(--accent); font-weight:600; }
+.srow input.topic { width:150px; }
+
 /* ---------- small screens ---------- */
 @media (max-width:860px) {
   .layout { grid-template-columns:minmax(0,1fr); padding:14px 12px 70px; }

@@ -22,7 +22,7 @@ from . import config
 from .feeds import Post
 from .sources import Source, normalize
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sources (
@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS sources (
     -- already seen. Set for sources added without a fetch (an OPML import),
     -- so they do not dump their whole backlog on the first pass.
     seeded   INTEGER NOT NULL DEFAULT 1,
+    -- Free-form subject ("security", "javascript") the daily plan groups by.
+    topic    TEXT,
     UNIQUE(kind, value)
 );
 
@@ -67,8 +69,20 @@ CREATE TABLE IF NOT EXISTS posts (
     starred    INTEGER NOT NULL DEFAULT 0,
     starred_at TEXT,
     -- When you read it (not when it was auto-marked seen). Feeds the activity chart.
-    read_at    TEXT
+    read_at    TEXT,
+    -- One line on what you took from it, written in the reader.
+    note       TEXT,
+    note_at    TEXT
 );
+
+-- The daily reading plan: the few posts picked for each day.
+CREATE TABLE IF NOT EXISTS plan (
+    day      TEXT    NOT NULL,
+    guid     TEXT    NOT NULL REFERENCES posts(guid) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    topic    TEXT,
+    PRIMARY KEY (day, guid)
+) WITHOUT ROWID;
 
 -- Mute and require rules, applied as posts arrive. source_id NULL = global.
 CREATE TABLE IF NOT EXISTS rules (
@@ -110,6 +124,7 @@ CREATE INDEX IF NOT EXISTS idx_posts_read_at ON posts(read_at);
 POST_COLUMNS = (
     "summary TEXT", "content TEXT", "image TEXT",
     "starred INTEGER NOT NULL DEFAULT 0", "starred_at TEXT", "read_at TEXT",
+    "note TEXT", "note_at TEXT",
 )
 
 
@@ -159,6 +174,8 @@ class Store:
                 conn.execute("ALTER TABLE sources ADD COLUMN last_error TEXT")
             if "seeded" not in columns:
                 conn.execute("ALTER TABLE sources ADD COLUMN seeded INTEGER NOT NULL DEFAULT 1")
+            if "topic" not in columns:
+                conn.execute("ALTER TABLE sources ADD COLUMN topic TEXT")
             post_columns = {r[1] for r in conn.execute("PRAGMA table_info(posts)")}
             if "hidden" not in post_columns:
                 conn.execute("ALTER TABLE posts ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
@@ -457,7 +474,7 @@ class Store:
         with self._connect() as conn:
             row = conn.execute(
                 """SELECT p.rowid AS id, p.guid, p.title, p.url, p.author, p.published,
-                          p.read, p.starred, p.hidden, p.summary, p.content, p.image,
+                          p.read, p.starred, p.hidden, p.summary, p.content, p.image, p.note,
                           s.id AS source_id, s.kind AS source_kind, s.value AS source_value
                    FROM posts p LEFT JOIN sources s ON s.id = p.source_id
                    WHERE p.rowid=?""", (row_id,)).fetchone()
@@ -530,7 +547,7 @@ class Store:
         """Per-source unread totals, for the sidebar filters."""
         with self._connect() as conn:
             return [dict(r) for r in conn.execute(
-                """SELECT s.id, s.kind, s.value, s.last_checked, s.failures, s.last_error,
+                """SELECT s.id, s.kind, s.value, s.topic, s.last_checked, s.failures, s.last_error,
                           SUM(CASE WHEN p.read=0 AND p.hidden=0 THEN 1 ELSE 0 END) AS unread,
                           SUM(CASE WHEN p.guid IS NOT NULL AND p.hidden=0 THEN 1 ELSE 0 END) AS total
                    FROM sources s LEFT JOIN posts p ON p.source_id = s.id
@@ -740,3 +757,119 @@ class Store:
             return conn.execute(
                 f"UPDATE posts SET read=1, delivered=1 WHERE guid IN ({placeholders})",
                 guids).rowcount
+
+    # ------------------------------------------------------------- daily plan
+
+    def set_source_topic(self, source_id: int, topic: str | None) -> bool:
+        topic = " ".join((topic or "").split()).lower()[:40] or None
+        with self._connect() as conn:
+            return conn.execute(
+                "UPDATE sources SET topic=? WHERE id=?", (topic, source_id)).rowcount > 0
+
+    def topics(self) -> list[str]:
+        with self._connect() as conn:
+            return [r[0] for r in conn.execute(
+                "SELECT DISTINCT topic FROM sources WHERE active=1 AND topic IS NOT NULL "
+                "ORDER BY topic")]
+
+    def source_ids_for_topic(self, topic: str) -> set[int]:
+        with self._connect() as conn:
+            return {r[0] for r in conn.execute(
+                "SELECT id FROM sources WHERE active=1 AND topic=?", (topic,))}
+
+    def plan_candidates(self, limit: int = 2000) -> list[dict]:
+        """Unread posts the planner may pick from, with what it scores them on.
+
+        ``body_chars`` stands in for reading time: computing it exactly means
+        parsing every stored body, and an estimate is all a ranking needs.
+        """
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(
+                """SELECT p.guid, p.source_id, p.starred, p.published, p.first_seen,
+                          LENGTH(p.content) AS body_chars
+                   FROM posts p JOIN sources s ON s.id = p.source_id
+                   WHERE p.read=0 AND p.hidden=0 AND s.active=1
+                   ORDER BY COALESCE(p.published, p.first_seen) DESC LIMIT ?""", (limit,))]
+
+    def planned_guids(self, since_day: str) -> set[str]:
+        with self._connect() as conn:
+            return {r[0] for r in conn.execute("SELECT guid FROM plan WHERE day >= ?", (since_day,))}
+
+    def save_plan(self, day: str, guids: list[str], topic: str | None) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM plan WHERE day=?", (day,))
+            conn.executemany(
+                "INSERT OR IGNORE INTO plan (day, guid, position, topic) VALUES (?,?,?,?)",
+                [(day, g, i, topic) for i, g in enumerate(guids)])
+
+    def replace_in_plan(self, day: str, old: str, new: str) -> bool:
+        with self._connect() as conn:
+            return conn.execute(
+                "UPDATE plan SET guid=? WHERE day=? AND guid=?", (new, day, old)).rowcount > 0
+
+    def plan_items(self, day: str) -> list[dict]:
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(
+                """SELECT p.rowid AS id, p.guid, p.title, p.url, p.author, p.published,
+                          p.read, p.delivered, p.starred, p.summary, p.image, p.note,
+                          p.content IS NOT NULL AS has_content, LENGTH(p.content) AS body_chars,
+                          s.id AS source_id, s.kind AS source_kind, s.value AS source_value,
+                          pl.topic AS plan_topic
+                   FROM plan pl JOIN posts p ON p.guid = pl.guid
+                   LEFT JOIN sources s ON s.id = p.source_id
+                   WHERE pl.day=? AND p.hidden=0 ORDER BY pl.position""", (day,))]
+
+    def has_plan(self, day: str) -> bool:
+        with self._connect() as conn:
+            return conn.execute("SELECT 1 FROM plan WHERE day=? LIMIT 1", (day,)).fetchone() is not None
+
+    def plan_days(self, before_or_on: str, limit: int = 400) -> list[dict]:
+        """``{day, total, done}`` for each planned day, newest first."""
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(
+                """SELECT pl.day, COUNT(*) AS total, SUM(p.read) AS done
+                   FROM plan pl JOIN posts p ON p.guid = pl.guid
+                   WHERE pl.day <= ? AND p.hidden=0
+                   GROUP BY pl.day ORDER BY pl.day DESC LIMIT ?""", (before_or_on, limit))]
+
+    def plan_day_for_row(self, row_id: int) -> str | None:
+        """The most recent plan day a post (by row id) belongs to."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """SELECT pl.day FROM plan pl JOIN posts p ON p.guid = pl.guid
+                   WHERE p.rowid=? ORDER BY pl.day DESC LIMIT 1""", (row_id,)).fetchone()
+        return row[0] if row else None
+
+    def set_note(self, row_id: int, note: str) -> bool:
+        note = (note or "").strip()[:2000] or None
+        with self._connect() as conn:
+            return conn.execute(
+                "UPDATE posts SET note=?, note_at=? WHERE rowid=?",
+                (note, _now() if note else None, row_id)).rowcount > 0
+
+    def notes(self, days: int = 7) -> list[dict]:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(
+                """SELECT p.rowid AS id, p.title, p.url, p.note, p.note_at,
+                          s.value AS source_value, s.topic AS topic
+                   FROM posts p LEFT JOIN sources s ON s.id = p.source_id
+                   WHERE p.note IS NOT NULL AND p.note_at >= ?
+                   ORDER BY p.note_at DESC""", (cutoff,))]
+
+    def expire_unread(self, days: int) -> int:
+        """Let unread posts older than ``days`` go: read, never delivered.
+
+        Saved posts and today's plan are left alone. This does not count as
+        you having read them, so the activity chart is unaffected.
+        """
+        if days <= 0:
+            return 0
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        with self._connect() as conn:
+            return conn.execute(
+                """UPDATE posts SET read=1, delivered=1
+                   WHERE read=0 AND hidden=0 AND starred=0
+                     AND COALESCE(published, first_seen) < ?
+                     AND guid NOT IN (SELECT guid FROM plan WHERE day >= ?)""",
+                (cutoff, datetime.now().date().isoformat())).rowcount
