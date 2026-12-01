@@ -320,6 +320,42 @@ Feed bodies are third-party HTML. They are sanitised against an allow-list on
 the way in (and again on the way out), and the page sends a strict
 Content-Security-Policy, so a hostile feed cannot run script in the app.
 
+## Android app
+
+`android/` is a standalone Android app: it fetches the feeds itself and keeps
+everything in a database on the phone, so no server or computer needs to be
+running. It is a Kotlin port of the same core — sources, feed parsing,
+per-host throttling, filters, the daily plan — with phone notifications in
+place of Telegram:
+
+- **Today** (the daily plan, topics per weekday, 🔥 streak), **Unread**, **All**,
+  **Saved**; search; 🎲 a random unread post;
+- a reader for the feed's own body (cleaned with jsoup, shown with JavaScript
+  off; right-to-left text lays out right-to-left), with the one-line note;
+- background checks every 1–12 hours, a morning plan notification and an
+  afternoon reminder (times and days are configurable);
+- sources with topics, mute/require filters, OPML import and export — export
+  from the desktop with `python3 main.py opml export subs.opml` and import it
+  on the phone;
+- the Android share sheet: share a blog, Medium profile or YouTube channel to
+  Posdater to follow it.
+
+Build and install (needs JDK 17+ and the Android SDK; `android/local.properties`
+points Gradle at it):
+
+```bash
+cd android
+./gradlew :app:testDebugUnitTest      # JVM tests for parser, filters, planner
+./gradlew :app:assembleDebug          # app/build/outputs/apk/debug/app-debug.apk
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+Google's own hosts (`dl.google.com`, Google Maven) refuse some networks.
+`settings.gradle.kts` therefore pulls Google's Android artifacts from the
+Myket mirror (`maven.myket.ir`); the SDK packages can be taken from the
+Tencent mirror (`mirrors.cloud.tencent.com/AndroidSDK`), checking each zip
+against the SHA-1 in its `repository2-3.xml`.
+
 ## Upgrading from the JSON version
 
 ```bash
