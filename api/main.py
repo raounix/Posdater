@@ -31,14 +31,15 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from posdater import config, plan, service  # noqa: E402
+from posdater import config, plan, service, sync  # noqa: E402
 from posdater.feeds import FeedError  # noqa: E402
 from posdater.htmlclean import reading_minutes, safe_url, sanitize  # noqa: E402
 from posdater.jobs import RefreshJob  # noqa: E402
@@ -74,6 +75,22 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
        "img-src 'self' https: http: data:; connect-src 'self'; worker-src 'self'; "
        "manifest-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'; "
        "form-action 'self'; frame-ancestors 'none'")
+
+
+LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+
+
+@app.middleware("http")
+async def lan_guard(request: Request, call_next):
+    """Only the signed sync endpoint is reachable from other machines.
+
+    Run with ``--host 0.0.0.0`` so the phone can sync, and the rest of the
+    API -- which has no authentication -- still answers only this machine.
+    """
+    host = request.client.host if request.client else None
+    if host not in LOOPBACK and not request.url.path.startswith("/api/sync/"):
+        return JSONResponse({"detail": "Only /api/sync/ is reachable from other devices."}, status_code=403)
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -188,12 +205,13 @@ def posts(
     limit: int = Query(200, ge=1, le=1000),
     hidden: bool = False,
     scope: str | None = Query(None, pattern="^(unread|all|starred|hidden)$"),
+    topic: str | None = Query(None, max_length=40),
 ):
     starred = False
     if scope:
         unread_only, hidden, starred = scope == "unread", scope == "hidden", scope == "starred"
     return {"posts": store.search(q, unread_only=unread_only, source_id=source_id,
-                                  limit=limit, hidden=hidden, starred=starred)}
+                                  limit=limit, hidden=hidden, starred=starred, topic=topic)}
 
 
 @app.get("/api/posts/{post_id}")
@@ -433,3 +451,58 @@ def set_note(post_id: int, payload: NoteIn):
 @app.get("/api/notes")
 def notes(days: int = Query(7, ge=1, le=365)):
     return {"notes": store.notes(days)}
+
+
+# ----------------------------------------------------------------- phone sync
+
+MAX_SYNC_BYTES = 64 * 1024 * 1024
+
+
+async def _signed_body(request: Request) -> bytes:
+    body = await request.body()
+    if len(body) > MAX_SYNC_BYTES:
+        raise HTTPException(status_code=413, detail="Sync payload too large.")
+    problem = sync.verify(store, request.headers.get("X-Posdater-Time"),
+                          request.headers.get("X-Posdater-Signature"), body)
+    if problem:
+        raise HTTPException(status_code=401, detail=problem)
+    return body
+
+
+@app.get("/api/sync/ping", include_in_schema=False)
+async def sync_ping(request: Request):
+    await _signed_body(request)
+    return {"ok": True, "name": "Posdater", "sources": store.stats()["sources"]}
+
+
+@app.post("/api/sync/v1", include_in_schema=False)
+async def sync_v1(request: Request):
+    """One full two-way sync with the Android app; see posdater/sync.py."""
+    import json as _json
+    body = await _signed_body(request)
+    try:
+        payload = _json.loads(body or b"{}")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Body is not JSON.") from exc
+    result = await run_in_threadpool(sync.handle, store, payload)
+    return Response(sync.encode(result), media_type="application/json")
+
+
+@app.get("/api/pairing")
+def pairing(request: Request):
+    """Shown in the web UI's Phone sync tab (this machine only)."""
+    port = request.url.port or 8000
+    return {"code": sync.pairing_code(store),
+            "addresses": [f"{ip}:{port}" for ip in sync.lan_addresses()],
+            "last_sync": store.get_meta(sync.LAST_SYNC_KEY)}
+
+
+@app.post("/api/pairing/regenerate")
+def regenerate_pairing(request: Request):
+    sync.regenerate(store)
+    return pairing(request)
+
+
+@app.get("/api/topics")
+def topics():
+    return {"topics": store.topics()}

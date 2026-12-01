@@ -361,6 +361,7 @@ private fun SettingsScreen(st: UiState, vm: MainViewModel, onExport: () -> Unit,
     val a = st.appSettings
     var importBackfill by remember { mutableStateOf(false) }
     LazyColumn(contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        item { DesktopSyncCard(st, vm) }
         item {
             SectionTitle("Appearance")
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -421,6 +422,56 @@ private fun ActivityBars(days: List<Pair<LocalDate, Int>>) {
         days.forEach { (_, n) ->
             Box(Modifier.weight(1f).fillMaxHeight(maxOf(0.06f, n.toFloat() / max)).clip(RoundedCornerShape(topStart = 2.dp, topEnd = 2.dp))
                 .background(if (n > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant))
+        }
+    }
+}
+
+
+// ----------------------------------------------------------- desktop sync
+
+@Composable
+private fun DesktopSyncCard(st: UiState, vm: MainViewModel) {
+    val d = st.desktop
+    var address by remember(d.address) { mutableStateOf(d.address) }
+    var code by remember { mutableStateOf("") }
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+        shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("🔄 Sync with desktop", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Text(
+                if (d.paired) "Sources, topics, read and saved posts, notes, filters and the daily plan stay the same " +
+                    "on this phone and Posdater on your computer whenever both are on the same network."
+                else "On the computer run  python3 main.py sync-info  (or open the web app → Manage → Phone sync) " +
+                    "and enter the address and code it shows.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            if (d.paired) {
+                Text("Desktop: ${d.address}", fontWeight = FontWeight.Medium)
+                Text(
+                    d.lastSync?.let { "Last sync ${relativeTime(it)}" } ?: "Not synced yet",
+                    style = MaterialTheme.typography.labelMedium,
+                )
+                d.lastError?.let {
+                    Text("Last attempt: $it", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { vm.syncDesktopNow() }, enabled = !d.busy) {
+                        if (d.busy) CircularProgressIndicator(Modifier.height(18.dp).width(18.dp), strokeWidth = 2.dp)
+                        else Text("Sync now")
+                    }
+                    OutlinedButton(onClick = vm::forgetDesktop, enabled = !d.busy) { Text("Unpair") }
+                }
+            } else {
+                OutlinedTextField(value = address, onValueChange = { address = it.trim() }, singleLine = true,
+                    label = { Text("Address") }, placeholder = { Text("192.168.1.10:8000") }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = code, onValueChange = { code = it.uppercase().take(24) }, singleLine = true,
+                    label = { Text("Pairing code") }, placeholder = { Text("ABCD-EFGH-IJKL-MNOP") }, modifier = Modifier.fillMaxWidth())
+                Button(onClick = { vm.pairDesktop(address, code) }, enabled = !d.busy && address.isNotBlank() && code.length >= 8,
+                    modifier = Modifier.fillMaxWidth()) {
+                    if (d.busy) CircularProgressIndicator(Modifier.height(18.dp).width(18.dp), strokeWidth = 2.dp)
+                    else Text("Connect and sync")
+                }
+            }
         }
     }
 }

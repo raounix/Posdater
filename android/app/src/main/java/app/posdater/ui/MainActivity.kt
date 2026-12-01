@@ -66,6 +66,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         vm.reload()
+        vm.maybeSyncDesktop()
     }
 
     private fun handle(intent: Intent?) {

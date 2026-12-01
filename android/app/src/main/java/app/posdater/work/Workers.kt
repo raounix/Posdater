@@ -9,6 +9,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import app.posdater.data.DesktopSync
 import app.posdater.data.Repo
 import java.time.Duration
 import java.time.LocalDate
@@ -22,6 +23,9 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         Repo.init(applicationContext)
         return try {
             Repo.sync()
+            // Then exchange state with the desktop, if paired and reachable.
+            // Away from home it simply is not, and that is fine.
+            if (DesktopSync.config() != null) runCatching { DesktopSync.sync() }
             if (Repo.appSettings().notifyNew) {
                 val fresh = Repo.store.unnotified(20)
                 if (fresh.isNotEmpty()) Notifier.newPosts(applicationContext, fresh, fresh.size)
@@ -46,9 +50,13 @@ class PlanWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         val settings = Repo.planSettings()
         val today = LocalDate.now()
         if (Repo.appSettings().notifyPlan && Planner.isWorkday(settings, today)) {
-            // A morning sync first, so the plan picks from fresh posts.
+            // A morning sync first, so the plan picks from fresh posts -- and a
+            // desktop sync, so a plan already made there is the one you get.
             if (!reminder) runCatching { Repo.sync() }.also { Repo.store.markNotified() }
-            Notifier.plan(applicationContext, Repo.buildPlan(today), reminder)
+            if (DesktopSync.config() != null) runCatching { DesktopSync.sync() }
+            val plan = Repo.buildPlan(today)
+            if (!reminder && DesktopSync.config() != null) runCatching { DesktopSync.sync() }
+            Notifier.plan(applicationContext, Repo.planStatus(today).takeIf { it.total > 0 } ?: plan, reminder)
         }
         return Result.success()
     }

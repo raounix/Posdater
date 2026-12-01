@@ -277,6 +277,15 @@ mark { background:var(--accent-soft); color:var(--accent); border-radius:3px; pa
                 border:1px solid currentColor; background:none; color:inherit;
                 font-size:.82rem; font-weight:600; }
 
+/* ---------- topic chips ---------- */
+.topic-chips { display:flex; gap:6px; flex-wrap:wrap; margin:-4px 0 12px; }
+.topic-chips button { border-radius:999px; padding:4px 12px; font-size:.82rem; color:var(--muted); }
+.topic-chips button.active { background:var(--accent); border-color:var(--accent); color:#fff; }
+.pairing { display:grid; grid-template-columns:auto 1fr; gap:6px 14px; margin:0 0 12px; }
+.pairing dt { color:var(--muted); font-size:.85rem; }
+.pairing dd { margin:0; }
+.pairing code { font-size:1.15rem; letter-spacing:.08em; font-weight:700; }
+
 /* ---------- daily plan ---------- */
 .plan-head { background:var(--panel); border:1px solid var(--line); border-radius:var(--radius);
              padding:14px 16px; margin-bottom:12px; }

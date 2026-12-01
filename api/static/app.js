@@ -11,9 +11,10 @@ const $ = (id) => document.getElementById(id);
 const state = {
   q: "", scope: "today", source: "", posts: [], polling: null,
   selected: -1, reader: null, sources: [], lastUnread: null, stats: null, plan: null,
+  topic: null, // null = every topic, "" = sources without one
 };
 const SCOPES = ["today", "unread", "all", "starred", "hidden"];
-const planView = () => state.scope === "today" && !state.q.trim() && !state.source;
+const planView = () => state.scope === "today" && !state.q.trim() && !state.source && state.topic === null;
 
 /* ---------- theme ---------- */
 const THEMES = ["auto", "light", "dark"];
@@ -237,6 +238,7 @@ async function load({ skeleton = false, freshGuids = new Set(), keepSelection = 
   const scope = state.scope === "today" ? "unread" : state.scope;
   const params = new URLSearchParams({ q: state.q, scope, limit: "300" });
   if (state.source) params.set("source_id", state.source);
+  if (state.topic !== null) params.set("topic", state.topic);
   try {
     const { posts } = await api(`/api/posts?${params}`);
     if (token !== loadToken) return;
@@ -353,8 +355,28 @@ function updateCounts(stats) {
   }
 }
 
+function renderTopicChips(sources) {
+  const topics = [...new Set(sources.map((s) => s.topic).filter(Boolean))].sort();
+  const box = $("topicChips");
+  box.hidden = !topics.length;
+  box.replaceChildren();
+  if (!topics.length) return;
+  const chip = (label, value) => {
+    const b = el("button", { text: label, class: state.topic === value ? "active" : "" });
+    b.addEventListener("click", () => {
+      state.topic = state.topic === value ? null : value;
+      renderTopicChips(state.sources);
+      load({ skeleton: true });
+    });
+    return b;
+  };
+  box.append(chip("All topics", null), ...topics.map((t) => chip("#" + t, t)));
+  if (sources.some((s) => !s.topic)) box.append(chip("No topic", ""));
+}
+
 function renderSources(sources) {
   state.sources = sources;
+  renderTopicChips(sources);
   const list = $("filters");
   const keep = list.firstElementChild;
   list.replaceChildren(keep);
@@ -1181,12 +1203,27 @@ $("planForm").addEventListener("submit", async (e) => {
   } catch (err) { toast(err.message, true); }
 });
 
+function paintPairing(p) {
+  $("pairCode").textContent = p.code;
+  $("pairAddr").replaceChildren(...(p.addresses.length ? p.addresses : ["(not on a network)"])
+    .map((a) => el("div", {}, el("code", { text: a }))));
+  $("pairLast").textContent = p.last_sync ? relTime(p.last_sync) : "never";
+}
+async function renderPairing() {
+  try { paintPairing(await api("/api/pairing")); } catch (err) { toast(err.message, true); }
+}
+$("pairRegen").addEventListener("click", async () => {
+  try { paintPairing(await post("/api/pairing/regenerate")); toast("New code. Enter it on the phone again."); }
+  catch (err) { toast(err.message, true); }
+});
+
 function showTab(name) {
   document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
   document.querySelectorAll(".tab").forEach((t) => (t.hidden = t.dataset.pane !== name));
   if (name === "sources") renderManageSources();
   if (name === "rules") { fillRuleSources(); renderRules(); }
   if (name === "plan") renderPlanSettings();
+  if (name === "phone") renderPairing();
 }
 document.querySelectorAll(".tabs button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
 function openManage(tab = "sources") { openDialog("manage"); showTab(tab); }

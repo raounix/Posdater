@@ -92,6 +92,8 @@ def save_settings(store: Store, size: int | None = None, max_minutes: int | None
             clean[str(key)] = topic or None
         settings.schedule = clean
     store.set_meta(SETTINGS_KEY, json.dumps(asdict(settings)))
+    # For sync: the newer settings win between this machine and the phone.
+    store.set_meta("plan_settings_changed", str(int(datetime.now(timezone.utc).timestamp() * 1000)))
     return settings
 
 
@@ -186,7 +188,13 @@ def build(store: Store, day: date | None = None, rebuild: bool = False) -> dict:
             fresh += pick(candidates, PlanSettings(**{**asdict(need), "size": need.size - len(fresh)}),
                           topic_ids, exclude=set(kept) | set(fresh))
         if kept or fresh:
-            store.save_plan(key, kept + fresh, topic)
+            # An automatic plan is stamped with the start of its day, a
+            # deliberate rebuild with now. Synced with the phone, a rebuild
+            # wins over an automatic plan, and two automatic plans of the
+            # same day tie (the desktop's is kept) instead of the later one
+            # silently replacing the list you already started reading.
+            day_start = int(datetime.combine(day, datetime.min.time()).timestamp() * 1000)
+            store.save_plan(key, kept + fresh, topic, changed_at=None if rebuild else day_start)
     return status(store, day)
 
 

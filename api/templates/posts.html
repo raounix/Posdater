@@ -97,6 +97,7 @@
       <span class="spacer"></span>
       <button id="readAll">Mark all read</button>
     </div>
+    <div class="topic-chips" id="topicChips" hidden></div>
     <button class="newpill" id="newPill" hidden></button>
     <section class="plan-head" id="planHead" hidden></section>
     <div id="list" aria-live="polite"></div>
@@ -148,6 +149,7 @@
       <button data-tab="plan" role="tab">Daily plan</button>
       <button data-tab="rules" role="tab">Filters</button>
       <button data-tab="io" role="tab">Import / export</button>
+      <button data-tab="phone" role="tab">Phone sync</button>
     </nav>
 
     <div class="tab" data-pane="sources">
@@ -201,6 +203,25 @@
       </footer>
     </div>
 
+    <div class="tab" data-pane="phone" hidden>
+      <div class="io">
+        <section>
+          <h4>Sync with the Android app</h4>
+          <p>In the app: <strong>⋮ → Settings → Sync with desktop</strong>. Enter one of these addresses and the
+             code. Sources, topics, read and saved posts, notes, filters and the daily plan then stay the same on both.</p>
+          <dl class="pairing">
+            <dt>Code</dt><dd><code id="pairCode">…</code></dd>
+            <dt>Address</dt><dd id="pairAddr">…</dd>
+            <dt>Last sync</dt><dd id="pairLast">never</dd>
+          </dl>
+          <p class="muted">The web app must listen on the network for the phone to reach it:
+             <code>uvicorn api.main:app --host 0.0.0.0 --port 8000</code>. Only the signed sync endpoint answers other
+             devices; everything else stays private to this computer.</p>
+          <button id="pairRegen">New code</button>
+        </section>
+      </div>
+    </div>
+
     <div class="tab" data-pane="io" hidden>
       <div class="io">
         <section>
@@ -221,6 +242,7 @@
   </div>
 </div>
 
+<!-- (the Phone sync pane is appended inside the Manage dialog below) -->
 <!-- Keyboard help -->
 <div class="backdrop" id="help" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
   <div class="modal small">

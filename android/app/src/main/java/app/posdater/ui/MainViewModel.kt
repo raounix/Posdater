@@ -4,6 +4,9 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.posdater.data.AppSettings
+import app.posdater.data.DesktopSync
+import app.posdater.data.PostFilter
+import app.posdater.data.TopicStat
 import app.posdater.data.ImportReport
 import app.posdater.data.Note
 import app.posdater.data.PlanSettings
@@ -26,7 +29,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
 
-enum class Tab(val label: String) { TODAY("Today"), UNREAD("Unread"), ALL("All"), SAVED("Saved") }
+enum class Tab(val label: String) { TODAY("Today"), UNREAD("Unread"), ALL("All"), SAVED("Saved"), STATS("Stats") }
+
+data class DesktopState(
+    val paired: Boolean = false,
+    val address: String = "",
+    val lastSync: String? = null,
+    val lastError: String? = null,
+    val busy: Boolean = false,
+)
 enum class Screen { MAIN, SOURCES, FILTERS, PLAN, SETTINGS }
 
 data class UiState(
@@ -49,8 +60,13 @@ data class UiState(
     val followPrefill: String? = null,
     val planSettings: PlanSettings = PlanSettings(),
     val appSettings: AppSettings = AppSettings(),
+    val filter: PostFilter = PostFilter(),
+    val topicStats: List<TopicStat> = emptyList(),
+    val heat: List<Pair<LocalDate, Int>> = emptyList(),
+    val desktop: DesktopState = DesktopState(),
+    val streak: Int = 0,
 ) {
-    val planView: Boolean get() = tab == Tab.TODAY && query.isBlank() && sourceFilter == null
+    val planView: Boolean get() = tab == Tab.TODAY && query.isBlank() && sourceFilter == null && filter.topic == null
 }
 
 data class UiMessage(val text: String, val actionLabel: String? = null, val action: (() -> Unit)? = null)
@@ -84,16 +100,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     // --------------------------------------------------------------- data
 
     fun reload() = viewModelScope.launch {
+        // A topic can vanish under the filter (renamed here, or by a desktop
+        // sync); its chip would be gone too, leaving no way to clear it.
+        _state.value.filter.topic?.takeIf { it.isNotEmpty() }?.let { t ->
+            val exists = withContext(Dispatchers.IO) { t in store.topics() }
+            if (!exists) _state.update { it.copy(filter = it.filter.copy(topic = null)) }
+        }
         val s = _state.value
         val loaded = withContext(Dispatchers.IO) {
             val plan = if (s.planView) Repo.buildPlan() else null
             val scope = when (s.tab) {
-                Tab.TODAY, Tab.UNREAD -> Scope.UNREAD
+                Tab.TODAY, Tab.UNREAD, Tab.STATS -> Scope.UNREAD
                 Tab.ALL -> Scope.ALL
                 Tab.SAVED -> Scope.STARRED
             }
             Loaded(
-                posts = plan?.items ?: store.search(s.query, scope, s.sourceFilter),
+                posts = when {
+                    plan != null -> plan.items
+                    s.tab == Tab.STATS -> emptyList()
+                    else -> store.search(s.query, scope, s.sourceFilter, filter = s.filter)
+                },
                 plan = plan,
                 notes = if (plan != null) store.notes(7) else emptyList(),
                 stats = store.stats(),
@@ -101,20 +127,77 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 rules = store.rules(),
                 topics = store.topics(),
                 activity = store.activity(14),
+                topicStats = if (s.tab == Tab.STATS) store.topicStats(30) else emptyList(),
+                heat = if (s.tab == Tab.STATS) store.activity(7 * 12) else emptyList(),
+                streak = if (s.tab == Tab.STATS) Repo.planStatus().streak else 0,
+                desktop = DesktopState(
+                    paired = DesktopSync.config() != null,
+                    address = DesktopSync.config()?.address ?: "",
+                    lastSync = DesktopSync.lastSync(),
+                    lastError = DesktopSync.lastError(),
+                    busy = _state.value.desktop.busy,
+                ),
             )
         }
         _state.update {
             it.copy(loading = false, posts = loaded.posts, plan = loaded.plan, notes = loaded.notes,
                 stats = loaded.stats, sources = loaded.sources, rules = loaded.rules, topics = loaded.topics,
-                activity = loaded.activity)
+                activity = loaded.activity, topicStats = loaded.topicStats, heat = loaded.heat,
+                streak = loaded.streak, desktop = loaded.desktop.copy(busy = it.desktop.busy))
         }
     }
 
     private data class Loaded(
         val posts: List<PostRow>, val plan: PlanStatus?, val notes: List<Note>, val stats: Stats,
         val sources: List<SourceRow>, val rules: List<Rule>, val topics: List<String>,
-        val activity: List<Pair<LocalDate, Int>>,
+        val activity: List<Pair<LocalDate, Int>>, val topicStats: List<TopicStat>,
+        val heat: List<Pair<LocalDate, Int>>, val streak: Int, val desktop: DesktopState,
     )
+
+    fun setFilter(f: PostFilter) {
+        _state.update { it.copy(filter = f, tab = if (f.topic != null && it.tab == Tab.TODAY) Tab.UNREAD else it.tab) }
+        reload()
+    }
+
+    // ------------------------------------------------------------ desktop
+
+    fun pairDesktop(address: String, code: String) = launchIo {
+        _state.update { it.copy(desktop = it.desktop.copy(busy = true)) }
+        try {
+            say(DesktopSync.pair(address, code))
+            syncDesktopNow(quiet = false)
+        } finally {
+            _state.update { it.copy(desktop = it.desktop.copy(busy = false)) }
+            reload()
+        }
+    }
+
+    fun syncDesktopNow(quiet: Boolean = false) = launchIo {
+        if (DesktopSync.config() == null) return@launchIo
+        _state.update { it.copy(desktop = it.desktop.copy(busy = true)) }
+        try {
+            val r = DesktopSync.sync()
+            if (!quiet) say("Synced with desktop · sent ${r.sent}, ${r.applied} change(s) here")
+        } catch (e: Exception) {
+            if (!quiet) say("Desktop sync failed: ${e.message}")
+        } finally {
+            _state.update { it.copy(desktop = it.desktop.copy(busy = false)) }
+            reload()
+        }
+    }
+
+    /** On opening the app: a quiet sync when on the desktop's network, at most every 5 minutes. */
+    fun maybeSyncDesktop() {
+        if (DesktopSync.config() == null || _state.value.desktop.busy) return
+        val last = DesktopSync.lastSync()?.let { runCatching { java.time.Instant.parse(it) }.getOrNull() }
+        if (last == null || java.time.Duration.between(last, java.time.Instant.now()).toMinutes() >= 5) syncDesktopNow(quiet = true)
+    }
+
+    fun forgetDesktop() = launchIo {
+        withContext(Dispatchers.IO) { DesktopSync.forget() }
+        say("Unpaired from the desktop")
+        reload()
+    }
 
     fun selectTab(tab: Tab) {
         _state.update { it.copy(tab = tab, screen = Screen.MAIN) }

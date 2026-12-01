@@ -29,6 +29,7 @@ data class PostRow(
     val sourceValue: String?,
     val note: String?,
     val content: String? = null,
+    val topic: String? = null,
 ) {
     val minutes: Int? get() = Html.minutes(bodyChars)
     val sourceName: String get() = prettySource(sourceKind, sourceValue)
@@ -48,6 +49,30 @@ data class Note(val id: Long, val title: String, val note: String, val noteAt: S
 
 enum class Scope { UNREAD, ALL, STARRED, HIDDEN }
 
+enum class Period(val label: String, val days: Long?) {
+    ANY("Any time", null), TODAY("Today", 1), WEEK("This week", 7), MONTH("This month", 30)
+}
+enum class Length(val label: String) { ANY("Any length"), QUICK("Quick (≤ 7 min)"), LONG("Long reads"), FULL("Full text only") }
+enum class Sort(val label: String) { NEWEST("Newest"), OLDEST("Oldest"), SHORTEST("Shortest first") }
+
+/** What the list is narrowed to, beyond the tab and the search box. */
+data class PostFilter(
+    /** null = every topic, "" = sources without a topic. */
+    val topic: String? = null,
+    /** null = every kind; "medium" covers the three Medium kinds. */
+    val kind: String? = null,
+    val period: Period = Period.ANY,
+    val length: Length = Length.ANY,
+    val withImage: Boolean = false,
+    val sort: Sort = Sort.NEWEST,
+) {
+    /** Filters set in the sheet (topic has its own chips). */
+    val advancedCount: Int get() =
+        listOf(kind != null, period != Period.ANY, length != Length.ANY, withImage, sort != Sort.NEWEST).count { it }
+}
+
+data class TopicStat(val topic: String?, val read: Int, val unread: Int)
+
 /**
  * SQLite store. Same invariants as posdater/store.py:
  *
@@ -56,7 +81,49 @@ enum class Scope { UNREAD, ALL, STARRED, HIDDEN }
  * - a removed post is kept as a hidden tombstone, so the next fetch cannot
  *   add it back.
  */
-class Store(context: Context) : SQLiteOpenHelper(context, "posdater.db", null, 1) {
+class Store(context: Context) : SQLiteOpenHelper(context, "posdater.db", null, 2) {
+
+    companion object {
+        /** Epoch ms, computed by SQLite so triggers can stamp rows themselves. */
+        const val NOW_MS = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
+
+        /**
+         * Change tracking for desktop sync -- the same triggers as
+         * posdater/store.py. An update that sets changed_at itself (sync
+         * applying a remote change) is left alone, so changes do not bounce.
+         */
+        val SYNC_SCHEMA = listOf(
+            """CREATE TABLE IF NOT EXISTS tombstones (kind TEXT NOT NULL, key TEXT NOT NULL,
+                changed_at INTEGER NOT NULL, PRIMARY KEY (kind, key)) WITHOUT ROWID""",
+            "CREATE TABLE IF NOT EXISTS plan_days (day TEXT PRIMARY KEY, changed_at INTEGER NOT NULL) WITHOUT ROWID",
+            "CREATE INDEX IF NOT EXISTS idx_posts_changed ON posts(changed_at)",
+            """CREATE TRIGGER IF NOT EXISTS posts_ins_stamp AFTER INSERT ON posts WHEN NEW.changed_at IS NULL
+               BEGIN UPDATE posts SET changed_at = $NOW_MS WHERE rowid = NEW.rowid; END""",
+            """CREATE TRIGGER IF NOT EXISTS posts_upd_stamp AFTER UPDATE OF read, starred, hidden, note ON posts
+               WHEN NEW.changed_at IS OLD.changed_at
+                AND (NEW.read IS NOT OLD.read OR NEW.starred IS NOT OLD.starred
+                     OR NEW.hidden IS NOT OLD.hidden OR NEW.note IS NOT OLD.note)
+               BEGIN UPDATE posts SET changed_at = $NOW_MS WHERE rowid = NEW.rowid; END""",
+            """CREATE TRIGGER IF NOT EXISTS sources_ins_stamp AFTER INSERT ON sources
+               BEGIN
+                 UPDATE sources SET changed_at = COALESCE(NEW.changed_at, $NOW_MS) WHERE id = NEW.id;
+                 DELETE FROM tombstones WHERE kind = 'source' AND key = NEW.kind || ':' || NEW.value;
+               END""",
+            """CREATE TRIGGER IF NOT EXISTS sources_upd_stamp AFTER UPDATE OF topic ON sources
+               WHEN NEW.changed_at IS OLD.changed_at AND NEW.topic IS NOT OLD.topic
+               BEGIN UPDATE sources SET changed_at = $NOW_MS WHERE id = NEW.id; END""",
+            """CREATE TRIGGER IF NOT EXISTS sources_del_tomb AFTER DELETE ON sources
+               BEGIN INSERT OR REPLACE INTO tombstones (kind, key, changed_at)
+                     VALUES ('source', OLD.kind || ':' || OLD.value, $NOW_MS); END""",
+            """CREATE TRIGGER IF NOT EXISTS rules_ins_stamp AFTER INSERT ON rules WHEN NEW.changed_at IS NULL
+               BEGIN UPDATE rules SET changed_at = $NOW_MS WHERE id = NEW.id; END""",
+            """CREATE TRIGGER IF NOT EXISTS rules_del_tomb AFTER DELETE ON rules
+               BEGIN INSERT OR REPLACE INTO tombstones (kind, key, changed_at)
+                 VALUES ('rule', OLD.action || '|' || OLD.pattern || '|' || COALESCE(
+                   (SELECT kind || ':' || value FROM sources WHERE id = OLD.source_id),
+                   CASE WHEN OLD.source_id IS NULL THEN '' ELSE '?' END), $NOW_MS); END""",
+        )
+    }
 
     override fun onConfigure(db: SQLiteDatabase) {
         db.setForeignKeyConstraintsEnabled(true)
@@ -98,9 +165,23 @@ class Store(context: Context) : SQLiteOpenHelper(context, "posdater.db", null, 1
             "CREATE INDEX idx_posts_starred ON posts(starred, starred_at DESC)",
             "CREATE INDEX idx_posts_read_at ON posts(read_at)",
         ).forEach(db::execSQL)
+        addSyncColumns(db, existingRowsStamp = null)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        // v2: change tracking for desktop sync. Rows from before it are
+        // stamped 1 ms after the epoch: the first sync carries them, any real
+        // edit since wins over them.
+        if (oldVersion < 2) addSyncColumns(db, existingRowsStamp = 1L)
+    }
+
+    private fun addSyncColumns(db: SQLiteDatabase, existingRowsStamp: Long?) {
+        for (table in listOf("posts", "sources", "rules")) {
+            db.execSQL("ALTER TABLE $table ADD COLUMN changed_at INTEGER")
+            if (existingRowsStamp != null) db.execSQL("UPDATE $table SET changed_at = $existingRowsStamp")
+        }
+        SYNC_SCHEMA.forEach(db::execSQL)
+    }
 
     private fun now() = Instant.now().truncatedTo(ChronoUnit.SECONDS).toString()
 
@@ -228,7 +309,7 @@ class Store(context: Context) : SQLiteOpenHelper(context, "posdater.db", null, 1
 
     private val postColumns = """p.rowid AS id, p.guid, p.title, p.url, p.author, p.published, p.read, p.starred,
         p.hidden, p.summary, p.image, p.note, p.content IS NOT NULL AS has_content, LENGTH(p.content) AS body_chars,
-        s.id AS source_id, s.kind AS source_kind, s.value AS source_value"""
+        s.id AS source_id, s.kind AS source_kind, s.value AS source_value, s.topic AS topic"""
 
     private fun postFrom(c: Cursor, withContent: Boolean = false) = PostRow(
         id = c.long("id"), guid = c.str("guid")!!, title = c.str("title")!!, url = c.str("url")!!,
@@ -237,12 +318,15 @@ class Store(context: Context) : SQLiteOpenHelper(context, "posdater.db", null, 1
         summary = c.str("summary"), image = c.str("image"), hasContent = c.int("has_content") == 1,
         bodyChars = c.intOrNull("body_chars"), sourceId = c.longOrNull("source_id"),
         sourceKind = c.str("source_kind"), sourceValue = c.str("source_value"), note = c.str("note"),
-        content = if (withContent) c.str("content") else null,
+        content = if (withContent) c.str("content") else null, topic = c.str("topic"),
     )
 
     private fun escapeLike(t: String) = t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
-    fun search(query: String = "", scope: Scope = Scope.UNREAD, sourceId: Long? = null, limit: Int = 300): List<PostRow> {
+    fun search(
+        query: String = "", scope: Scope = Scope.UNREAD, sourceId: Long? = null, limit: Int = 300,
+        filter: PostFilter = PostFilter(),
+    ): List<PostRow> {
         val where = mutableListOf(if (scope == Scope.HIDDEN) "p.hidden=1" else "p.hidden=0")
         val args = mutableListOf<Any?>()
         when (scope) {
@@ -251,12 +335,40 @@ class Store(context: Context) : SQLiteOpenHelper(context, "posdater.db", null, 1
             else -> {}
         }
         if (sourceId != null) { where += "p.source_id=?"; args += sourceId }
+        when (filter.topic) {
+            null -> {}
+            "" -> where += "s.topic IS NULL"
+            else -> { where += "s.topic=?"; args += filter.topic }
+        }
+        when (filter.kind) {
+            null -> {}
+            "medium" -> where += "s.kind IN ('${Kinds.MEDIUM_USER}','${Kinds.MEDIUM_TAG}','${Kinds.MEDIUM_PUB}')"
+            else -> { where += "s.kind=?"; args += filter.kind }
+        }
+        filter.period.days?.let {
+            where += "COALESCE(p.published, p.first_seen) >= ?"
+            args += Instant.now().minus(it, ChronoUnit.DAYS).toString()
+        }
+        if (filter.withImage) where += "p.image IS NOT NULL"
+        val teaser = Html.TEASER_CHARS
+        val quickMax = (7 * 230 * 6 / 0.65).toInt()
+        when (filter.length) {
+            Length.ANY -> {}
+            Length.QUICK -> where += "(p.content IS NULL OR LENGTH(p.content) <= $quickMax)"
+            Length.LONG -> where += "LENGTH(p.content) > $quickMax"
+            Length.FULL -> where += "LENGTH(p.content) >= $teaser"
+        }
         for (term in query.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.take(8)) {
             where += "(p.title LIKE ? ESCAPE '\\' OR p.author LIKE ? ESCAPE '\\' OR s.value LIKE ? ESCAPE '\\' OR p.summary LIKE ? ESCAPE '\\')"
             val like = "%${escapeLike(term)}%"
             args.addAll(listOf(like, like, like, like))
         }
-        val order = if (scope == Scope.STARRED) "p.starred_at DESC" else "COALESCE(p.published, p.first_seen) DESC"
+        val order = when {
+            filter.sort == Sort.OLDEST -> "COALESCE(p.published, p.first_seen) ASC"
+            filter.sort == Sort.SHORTEST -> "COALESCE(LENGTH(p.content), 0) ASC, COALESCE(p.published, p.first_seen) DESC"
+            scope == Scope.STARRED -> "p.starred_at DESC"
+            else -> "COALESCE(p.published, p.first_seen) DESC"
+        }
         args += limit
         return query("""SELECT $postColumns FROM posts p LEFT JOIN sources s ON s.id = p.source_id
                         WHERE ${where.joinToString(" AND ")} ORDER BY $order LIMIT ?""", *args.toTypedArray())
@@ -334,6 +446,16 @@ class Store(context: Context) : SQLiteOpenHelper(context, "posdater.db", null, 1
         return (0 until days).map { start.plusDays(it.toLong()).let { d -> d to (counts[d] ?: 0) } }
     }
 
+    /** Read and unread counts per topic; read = what you read in the last [days]. */
+    fun topicStats(days: Int = 30): List<TopicStat> = query(
+        """SELECT s.topic AS topic,
+                  SUM(CASE WHEN p.read_at >= ? THEN 1 ELSE 0 END) AS read,
+                  SUM(CASE WHEN p.read=0 AND p.hidden=0 THEN 1 ELSE 0 END) AS unread
+           FROM posts p JOIN sources s ON s.id = p.source_id
+           GROUP BY s.topic ORDER BY read DESC, unread DESC""",
+        Instant.now().minus(days.toLong(), ChronoUnit.DAYS).toString()
+    ).all { TopicStat(it.str("topic"), it.int("read"), it.int("unread")) }
+
     fun prune(keepDays: Int = 180): Int {
         val cutoff = Instant.now().minus(keepDays.toLong(), ChronoUnit.DAYS).toString()
         return exec("""DELETE FROM posts WHERE read=1 AND hidden=0 AND starred=0 AND note IS NULL AND first_seen < ?
@@ -386,17 +508,21 @@ class Store(context: Context) : SQLiteOpenHelper(context, "posdater.db", null, 1
     fun plannedGuids(sinceDay: String): Set<String> =
         query("SELECT guid FROM plan WHERE day >= ?", sinceDay).all { it.getString(0) }.toSet()
 
-    fun savePlan(day: String, guids: List<String>, topic: String?) {
+    fun savePlan(day: String, guids: List<String>, topic: String?, changedAt: Long? = null) {
         val db = writableDatabase
         db.beginTransaction()
         try {
+            exec("INSERT OR REPLACE INTO plan_days (day, changed_at) VALUES (?, COALESCE(?, $NOW_MS))", day, changedAt)
             exec("DELETE FROM plan WHERE day=?", day)
             guids.forEachIndexed { i, g -> exec("INSERT OR IGNORE INTO plan (day, guid, position, topic) VALUES (?,?,?,?)", day, g, i, topic) }
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
     }
 
-    fun replaceInPlan(day: String, old: String, new: String) = exec("UPDATE plan SET guid=? WHERE day=? AND guid=?", new, day, old) > 0
+    fun replaceInPlan(day: String, old: String, new: String): Boolean {
+        exec("INSERT OR REPLACE INTO plan_days (day, changed_at) VALUES (?, $NOW_MS)", day)
+        return exec("UPDATE plan SET guid=? WHERE day=? AND guid=?", new, day, old) > 0
+    }
 
     fun planItems(day: String): List<PostRow> = query(
         """SELECT $postColumns FROM plan pl JOIN posts p ON p.guid = pl.guid

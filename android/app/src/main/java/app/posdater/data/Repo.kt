@@ -227,7 +227,10 @@ object Repo {
     fun appSettings() = AppSettings.fromJson(store.getMeta("app_settings"))
     fun saveAppSettings(s: AppSettings) = store.setMeta("app_settings", s.toJson())
     fun planSettings() = PlanSettings.fromJson(store.getMeta("plan_settings"))
-    fun savePlanSettings(s: PlanSettings) = store.setMeta("plan_settings", s.toJson())
+    fun savePlanSettings(s: PlanSettings, changedAt: Long = System.currentTimeMillis()) {
+        store.setMeta("plan_settings", s.toJson())
+        store.setMeta("plan_settings_changed", changedAt.toString())
+    }
 
     // ---------------------------------------------------------- daily plan
 
@@ -254,7 +257,11 @@ object Repo {
             val need = (s.size - kept.size).coerceAtLeast(0)
             var fresh = if (need > 0) Planner.pick(candidates, need, s, topicIds, offered + kept) else emptyList()
             if (fresh.size < need) fresh = fresh + Planner.pick(candidates, need - fresh.size, s, topicIds, kept.toSet() + fresh)
-            if (kept.isNotEmpty() || fresh.isNotEmpty()) store.savePlan(key, kept + fresh, topic)
+            // Automatic plans are stamped with the start of their day, rebuilds
+            // with now: synced with the desktop, a rebuild wins, and two
+            // automatic plans of one day tie (the desktop's is kept).
+            val dayStart = day.atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+            if (kept.isNotEmpty() || fresh.isNotEmpty()) store.savePlan(key, kept + fresh, topic, if (rebuild) null else dayStart)
         }
         planStatus(day)
     }

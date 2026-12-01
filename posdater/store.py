@@ -22,7 +22,7 @@ from . import config
 from .feeds import Post
 from .sources import Source, normalize
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sources (
@@ -121,10 +121,78 @@ CREATE INDEX IF NOT EXISTS idx_posts_starred ON posts(starred, starred_at DESC);
 CREATE INDEX IF NOT EXISTS idx_posts_read_at ON posts(read_at);
 """
 
+# Epoch milliseconds, the unit every sync timestamp uses. Computed inside
+# SQLite so triggers can stamp rows without the application's help.
+NOW_MS = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
+
+# Change tracking for syncing with the Android app. Every row that can sync
+# carries changed_at (epoch ms). Triggers stamp it on insert and on the
+# state changes that matter, so none of the methods below need to know
+# about sync. An update that sets changed_at itself -- the sync code
+# applying a remote change -- is left alone, which is what stops a change
+# from bouncing back and forth forever.
+_SYNC_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS tombstones (
+    kind       TEXT    NOT NULL,      -- 'source' | 'rule'
+    key        TEXT    NOT NULL,
+    changed_at INTEGER NOT NULL,
+    PRIMARY KEY (kind, key)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS plan_days (
+    day        TEXT    PRIMARY KEY,
+    changed_at INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_posts_changed ON posts(changed_at);
+
+CREATE TRIGGER IF NOT EXISTS posts_ins_stamp AFTER INSERT ON posts
+WHEN NEW.changed_at IS NULL
+BEGIN UPDATE posts SET changed_at = {NOW_MS} WHERE rowid = NEW.rowid; END;
+
+CREATE TRIGGER IF NOT EXISTS posts_upd_stamp
+AFTER UPDATE OF read, starred, hidden, note ON posts
+WHEN NEW.changed_at IS OLD.changed_at
+ AND (NEW.read IS NOT OLD.read OR NEW.starred IS NOT OLD.starred
+      OR NEW.hidden IS NOT OLD.hidden OR NEW.note IS NOT OLD.note)
+BEGIN UPDATE posts SET changed_at = {NOW_MS} WHERE rowid = NEW.rowid; END;
+
+CREATE TRIGGER IF NOT EXISTS sources_ins_stamp AFTER INSERT ON sources
+BEGIN
+    UPDATE sources SET changed_at = COALESCE(NEW.changed_at, {NOW_MS}) WHERE id = NEW.id;
+    DELETE FROM tombstones WHERE kind = 'source' AND key = NEW.kind || ':' || NEW.value;
+END;
+
+CREATE TRIGGER IF NOT EXISTS sources_upd_stamp AFTER UPDATE OF topic ON sources
+WHEN NEW.changed_at IS OLD.changed_at AND NEW.topic IS NOT OLD.topic
+BEGIN UPDATE sources SET changed_at = {NOW_MS} WHERE id = NEW.id; END;
+
+CREATE TRIGGER IF NOT EXISTS sources_del_tomb AFTER DELETE ON sources
+BEGIN
+    INSERT OR REPLACE INTO tombstones (kind, key, changed_at)
+    VALUES ('source', OLD.kind || ':' || OLD.value, {NOW_MS});
+END;
+
+CREATE TRIGGER IF NOT EXISTS rules_ins_stamp AFTER INSERT ON rules
+WHEN NEW.changed_at IS NULL
+BEGIN UPDATE rules SET changed_at = {NOW_MS} WHERE id = NEW.id; END;
+
+-- A rule of a source being deleted cascades here after the source row is
+-- gone, so its key gets a '?' that matches nothing: the other side removes
+-- that rule anyway when it removes the source.
+CREATE TRIGGER IF NOT EXISTS rules_del_tomb AFTER DELETE ON rules
+BEGIN
+    INSERT OR REPLACE INTO tombstones (kind, key, changed_at)
+    VALUES ('rule', OLD.action || '|' || OLD.pattern || '|' || COALESCE(
+        (SELECT kind || ':' || value FROM sources WHERE id = OLD.source_id),
+        CASE WHEN OLD.source_id IS NULL THEN '' ELSE '?' END), {NOW_MS});
+END;
+"""
+
 POST_COLUMNS = (
     "summary TEXT", "content TEXT", "image TEXT",
     "starred INTEGER NOT NULL DEFAULT 0", "starred_at TEXT", "read_at TEXT",
-    "note TEXT", "note_at TEXT",
+    "note TEXT", "note_at TEXT", "changed_at INTEGER",
 )
 
 
@@ -176,13 +244,25 @@ class Store:
                 conn.execute("ALTER TABLE sources ADD COLUMN seeded INTEGER NOT NULL DEFAULT 1")
             if "topic" not in columns:
                 conn.execute("ALTER TABLE sources ADD COLUMN topic TEXT")
+            if "changed_at" not in columns:
+                # Existing rows predate sync: stamp them 1 ms after the epoch
+                # so the first sync carries them, but any real edit wins.
+                conn.execute("ALTER TABLE sources ADD COLUMN changed_at INTEGER")
+                conn.execute("UPDATE sources SET changed_at = 1")
+            rule_columns = {r[1] for r in conn.execute("PRAGMA table_info(rules)")}
+            if "changed_at" not in rule_columns:
+                conn.execute("ALTER TABLE rules ADD COLUMN changed_at INTEGER")
+                conn.execute("UPDATE rules SET changed_at = 1")
             post_columns = {r[1] for r in conn.execute("PRAGMA table_info(posts)")}
             if "hidden" not in post_columns:
                 conn.execute("ALTER TABLE posts ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
             for definition in POST_COLUMNS:
                 if definition.split()[0] not in post_columns:
                     conn.execute(f"ALTER TABLE posts ADD COLUMN {definition}")
+            if "changed_at" not in post_columns:
+                conn.execute("UPDATE posts SET changed_at = 1")
             conn.executescript(_LATE_INDEXES)
+            conn.executescript(_SYNC_SCHEMA)
             conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             conn.commit()
         finally:
@@ -505,7 +585,8 @@ class Store:
 
     def search(self, query: str = "", unread_only: bool = True,
                source_id: int | None = None, limit: int = 200,
-               hidden: bool = False, starred: bool = False) -> list[dict]:
+               hidden: bool = False, starred: bool = False,
+               topic: str | None = None) -> list[dict]:
         """Posts matching a free-text query over title, author and source.
 
         Empty query means "everything", so the same call backs both the default
@@ -521,6 +602,11 @@ class Store:
         if source_id is not None:
             where.append("p.source_id=?")
             params.append(source_id)
+        if topic == "":
+            where.append("s.topic IS NULL")
+        elif topic:
+            where.append("s.topic=?")
+            params.append(topic.strip().lower())
         if query.strip():
             # Every term must appear somewhere in the row: AND of ORs.
             for term in query.split()[:8]:
@@ -536,7 +622,8 @@ class Store:
         sql = f"""SELECT p.rowid AS id, p.guid, p.title, p.url, p.author, p.published,
                          p.read, p.delivered, p.starred, p.summary, p.image,
                          p.content IS NOT NULL AS has_content,
-                         s.id AS source_id, s.kind AS source_kind, s.value AS source_value
+                         s.id AS source_id, s.kind AS source_kind, s.value AS source_value,
+                         s.topic AS topic
                   FROM posts p LEFT JOIN sources s ON s.id = p.source_id
                   WHERE {' AND '.join(where)}
                   ORDER BY {order} LIMIT ?"""
@@ -795,8 +882,12 @@ class Store:
         with self._connect() as conn:
             return {r[0] for r in conn.execute("SELECT guid FROM plan WHERE day >= ?", (since_day,))}
 
-    def save_plan(self, day: str, guids: list[str], topic: str | None) -> None:
+    def save_plan(self, day: str, guids: list[str], topic: str | None,
+                  changed_at: int | None = None) -> None:
         with self._connect() as conn:
+            conn.execute(
+                f"INSERT OR REPLACE INTO plan_days (day, changed_at) VALUES (?, COALESCE(?, {NOW_MS}))",
+                (day, changed_at))
             conn.execute("DELETE FROM plan WHERE day=?", (day,))
             conn.executemany(
                 "INSERT OR IGNORE INTO plan (day, guid, position, topic) VALUES (?,?,?,?)",
@@ -804,6 +895,8 @@ class Store:
 
     def replace_in_plan(self, day: str, old: str, new: str) -> bool:
         with self._connect() as conn:
+            conn.execute(
+                f"INSERT OR REPLACE INTO plan_days (day, changed_at) VALUES (?, {NOW_MS})", (day,))
             return conn.execute(
                 "UPDATE plan SET guid=? WHERE day=? AND guid=?", (new, day, old)).rowcount > 0
 

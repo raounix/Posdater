@@ -73,7 +73,7 @@ fun ReaderScreen(p: PostRow, vm: MainViewModel, snackbar: SnackbarHostState) {
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
-        topBar = {
+        topBar = { Column {
             TopAppBar(
                 title = {},
                 navigationIcon = { IconButton(onClick = vm::closeReader) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
@@ -94,7 +94,12 @@ fun ReaderScreen(p: PostRow, vm: MainViewModel, snackbar: SnackbarHostState) {
                     }) { Icon(Icons.Filled.Share, "Share") }
                 },
             )
-        },
+            // How far through the post you are.
+            androidx.compose.material3.LinearProgressIndicator(
+                progress = { if (scroll.maxValue > 0) scroll.value.toFloat() / scroll.maxValue else 0f },
+                modifier = Modifier.fillMaxWidth().height(3.dp),
+            )
+        } },
     ) { padding ->
         Column(
             Modifier.fillMaxSize().padding(padding).verticalScroll(scroll).padding(horizontal = 18.dp, vertical = 8.dp),
@@ -104,6 +109,10 @@ fun ReaderScreen(p: PostRow, vm: MainViewModel, snackbar: SnackbarHostState) {
                     .joinToString(" · "),
                 style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            p.topic?.let {
+                Text("#$it", color = colorFor(it), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(top = 8.dp))
+            }
             Text(p.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold,
                 modifier = Modifier.padding(top = 6.dp, bottom = 14.dp))
 

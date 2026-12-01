@@ -11,7 +11,7 @@ import argparse
 import logging
 import sys
 
-from posdater import config, listener, migrate, plan, service
+from posdater import config, listener, migrate, plan, service, sync
 from posdater.config import ConfigError
 from posdater.feeds import FeedError
 from posdater.lock import AlreadyRunning
@@ -407,6 +407,24 @@ def cmd_plan(store: Store, args) -> int:
     return 0
 
 
+def cmd_sync_info(store: Store, args) -> int:
+    """How to pair the Android app with this machine."""
+    code = sync.regenerate(store) if args.regenerate else sync.pairing_code(store)
+    addresses = sync.lan_addresses()
+    print("Pair the Android app: Posdater > Settings > Sync with desktop\n")
+    print(f"  Pairing code : {code}")
+    for ip in addresses or ["(no network address found)"]:
+        print(f"  Address      : {ip}:{args.port}")
+    last = store.get_meta(sync.LAST_SYNC_KEY)
+    print(f"  Last sync    : {last[:19].replace('T', ' ') + ' UTC' if last else 'never'}")
+    print("\nThe web app must be running and reachable on the network:")
+    print(f"  uvicorn api.main:app --host 0.0.0.0 --port {args.port}")
+    print("Only /api/sync/ answers other devices; requests must be signed with the code.")
+    if args.regenerate:
+        print("\nNew code: phones paired with the old one must enter this one.")
+    return 0
+
+
 def cmd_prune(store: Store, args) -> int:
     print(f"Removed {store.prune(keep_days=args.days)} old post(s).")
     return 0
@@ -716,6 +734,11 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--done", type=int, nargs="+", metavar="N",
                     help="mark plan item(s) N read, numbered as listed")
     pl.set_defaults(func=cmd_plan)
+
+    si = sub.add_parser("sync-info", help="pairing code and address for the Android app")
+    si.add_argument("--port", type=int, default=8000, help="port the web app listens on")
+    si.add_argument("--regenerate", action="store_true", help="make a new pairing code")
+    si.set_defaults(func=cmd_sync_info)
 
     prune = sub.add_parser("prune", help="delete old delivered+read posts")
     prune.add_argument("--days", type=int, default=180)

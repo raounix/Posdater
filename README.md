@@ -340,6 +340,39 @@ place of Telegram:
 - the Android share sheet: share a blog, Medium profile or YouTube channel to
   Posdater to follow it.
 
+It also has topic chips and a filter sheet (source type, date, length, with
+picture, sort), swipe right to mark read and left to save, and a **Stats** tab
+(12-week reading heatmap, streak, reading per topic).
+
+### Sync between the phone and the desktop
+
+The phone and Posdater on your computer keep the same sources and topics,
+read and saved posts, notes, filters, daily plan and plan settings, in both
+directions, whenever they are on the same network. No cloud, no account.
+
+1. Run the web app so the network can reach it:
+   `uvicorn api.main:app --host 0.0.0.0 --port 8000`
+2. Get the address and pairing code: `python3 main.py sync-info`, or the web
+   app's *Manage → Phone sync* tab.
+3. On the phone: *⋮ → Settings & desktop sync*, enter both, *Connect and sync*.
+
+From then on the phone syncs when you open it and after each background
+check; *⋮ → Sync with desktop now* does it on demand.
+
+- **Security.** With `--host 0.0.0.0`, only `/api/sync/` answers other
+  devices; the rest of the API (which has no login) still answers only this
+  computer. Sync requests are signed with HMAC-SHA256 using the pairing code,
+  so the code never crosses the network and a captured request expires after
+  ten minutes. The content itself is plain HTTP on your LAN.
+  `sync-info --regenerate` makes a new code.
+- **Merging.** A post read on either side is read on both. For saved, removed,
+  notes, topics, plan settings and the day's plan, the newer change wins; two
+  automatic plans of the same day keep the desktop's. Unfollowing a source or
+  removing a filter carries over instead of syncing back.
+- How it works: SQLite triggers stamp every change (`changed_at`, epoch ms) on
+  both sides, deletions leave tombstones, and one signed request exchanges
+  everything changed since the last sync -- see `posdater/sync.py`.
+
 Build and install (needs JDK 17+ and the Android SDK; `android/local.properties`
 points Gradle at it):
 
